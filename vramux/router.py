@@ -632,6 +632,22 @@ class Router:
             return _lease_error(exc)
         return web.json_response({"lease": lease.id, "released": True})
 
+    async def lease_revoke(self, request: web.Request) -> web.Response:
+        """Dump a lease by id or owner: stop its holder, then drop it."""
+        if self.broker is None:
+            return web.json_response({"error": "leasing disabled"}, status=503)
+        try:
+            result = await self.broker.revoke(request.match_info["lease_id"])
+        except LeaseError as exc:
+            return _lease_error(exc)
+        return web.json_response(result)
+
+    async def lease_dump(self, _request: web.Request) -> web.Response:
+        """Revoke every lease, whoever holds it."""
+        if self.broker is None:
+            return web.json_response({"error": "leasing disabled"}, status=503)
+        return web.json_response({"revoked": await self.broker.dump()})
+
     async def lease_renew(self, request: web.Request) -> web.Response:
         if self.broker is None:
             return web.json_response({"error": "leasing disabled"}, status=503)
@@ -1103,6 +1119,8 @@ def make_app(
     app.router.add_post("/gpu/lease", r.lease_acquire)
     app.router.add_delete("/gpu/lease/{lease_id}", r.lease_release)
     app.router.add_post("/gpu/lease/{lease_id}/renew", r.lease_renew)
+    app.router.add_post("/gpu/lease/{lease_id}/revoke", r.lease_revoke)
+    app.router.add_post("/gpu/dump", r.lease_dump)
     app.router.add_post("/gpu/evict", r.evict)
     # The window routes before `{job_id}`, which would otherwise match them.
     app.router.add_post("/gpu/jobs/window", r.window_open)

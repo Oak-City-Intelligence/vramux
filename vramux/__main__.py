@@ -231,8 +231,10 @@ def main() -> None:
     p_free.add_argument("--mb", type=int, required=True)
     p_free.add_argument("--wait", type=float, default=0.0)
 
-    p_evict = sub.add_parser("evict", help="unload a resident model by name")
+    p_evict = sub.add_parser("evict", help="unload a resident model by name, or dump a lease by id or owner")
     p_evict.add_argument("tag")
+
+    sub.add_parser("dump", help="kick out every lease holder, no names needed")
 
     sub.add_parser("leases", help="list the leases currently held")
 
@@ -251,6 +253,7 @@ def main() -> None:
         "lease": cli.lease,
         "free": cli.free,
         "evict": cli.evict,
+        "dump": cli.dump,
         "leases": cli.leases,
         "top": _top,
     }

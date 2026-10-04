@@ -71,6 +71,9 @@ def _fail(payload: dict, prefix: str = "") -> int:
 # is a matter of seconds.
 _RESTART_RETRY = 3.0
 
+# Seconds a revoked command gets to exit on SIGTERM before it is killed.
+_REVOKE_GRACE = 10.0
+
 _YIELD_SIGNALS = {
     "term": signal.SIGTERM,
     "int": signal.SIGINT,
@@ -91,10 +94,12 @@ class _Renewer:
     expire anyway.
     """
 
-    def __init__(self, url: str, ttl: float, on_yield=None) -> None:
+    def __init__(self, url: str, ttl: float, on_yield=None, on_revoke=None) -> None:
         self.url = url
         self.interval = max(1.0, ttl / _RENEWALS_PER_TTL)
         self._on_yield = on_yield
+        self._on_revoke = on_revoke
+        self._revoked = False
         self._yielded = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -111,6 +116,10 @@ class _Renewer:
             wait = self.interval
             status, payload = _request(self.url, method="POST", body={})
             if status == 200:
+                if payload.get("revoked") and not self._revoked:
+                    self._revoked = True
+                    if self._on_revoke is not None:
+                        self._on_revoke()
                 self._check_yield(payload)
                 continue
             # Losing the lease mid-run is worth saying out loud: the memory is
@@ -213,8 +222,23 @@ def lease(args) -> int:
         print(f"vramux: forwarding {sig.name} to the command", file=sys.stderr)
         child.send_signal(sig)
 
+    def on_revoke() -> None:
+        # An operator dumped this lease, so unlike a yield request this is not
+        # optional: the command is stopped, and killed if it does not go.
+        if child is None or child.poll() is not None:
+            return
+        print("vramux: lease revoked — stopping the command", file=sys.stderr)
+        child.send_signal(signal.SIGTERM)
+
+        def finish() -> None:
+            try:
+                child.wait(timeout=_REVOKE_GRACE)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        threading.Thread(target=finish, daemon=True).start()
+
     renewer = _Renewer(_url(args, f"/gpu/lease/{lease_id}/renew"), args.ttl,
-                       on_yield=on_yield)
+                       on_yield=on_yield, on_revoke=on_revoke)
     renewer.start()
 
     previous = {
@@ -267,10 +291,60 @@ def free(args) -> int:
         time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
 
 
+def _revoke(args, ref: str) -> int:
+    status, payload = _request(
+        _url(args, f"/gpu/lease/{ref}/revoke"), method="POST", body={}, timeout=60,
+    )
+    if status != 200:
+        return _fail(payload, "vramux evict: ")
+    print(f"revoked {payload['lease']} ({payload['owner']}): "
+          f"signalled {payload['signalled'] or 'nothing'}")
+    if payload["denied"]:
+        print(f"vramux evict: not permitted to signal {payload['denied']} — "
+              f"another user's process. The lease stays on the books until it "
+              f"exits; stop it as that user, or as root.", file=sys.stderr)
+        return 1
+    print("lease released" if payload["released"]
+          else "lease kept: the holder is still running")
+    return 0 if payload["released"] else 1
+
+
+def dump(args) -> int:
+    """Kick out every lease holder. No name needed."""
+    status, payload = _request(_url(args, "/gpu/dump"), method="POST", body={},
+                               timeout=120)
+    if status != 200:
+        return _fail(payload, "vramux dump: ")
+    rows = payload.get("revoked", [])
+    if not rows:
+        print("no leases held")
+        return 0
+    stuck = 0
+    for row in rows:
+        state = "released" if row["released"] else "STILL HELD"
+        print(f"{row['lease']} ({row['owner']}): {state}, "
+              f"signalled {row['signalled'] or 'nothing'}")
+        if row["denied"]:
+            stuck += 1
+            print(f"  not permitted to signal {row['denied']} — another user's "
+                  f"process; stop it as that user, or as root", file=sys.stderr)
+        elif not row["released"]:
+            stuck += 1
+    return 1 if stuck else 0
+
+
 def evict(args) -> int:
+    """Unload a resident model by tag, or dump a lease by id or owner."""
+    if args.tag.startswith("lse_"):
+        return _revoke(args, args.tag)
     status, payload = _request(
         _url(args, "/gpu/evict"), method="POST", body={"tag": args.tag}, timeout=180,
     )
+    if status == 404:
+        # Not a resident model; maybe the name of whoever holds a lease.
+        rows = _request(_url(args, "/gpu/lease"))[1].get("leases", [])
+        if any(row["owner"] == args.tag for row in rows):
+            return _revoke(args, args.tag)
     if status != 200:
         return _fail(payload, "vramux evict: ")
     print(f"evicted {args.tag}")

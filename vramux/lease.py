@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -145,6 +146,14 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True  # alive, and owned by another user
+    try:
+        with open(f"/proc/{pid}/stat", "r") as fh:
+            # A zombie has exited and holds nothing; only its parent has yet
+            # to collect it.
+            if fh.read().rpartition(")")[2].split()[0] == "Z":
+                return False
+    except (OSError, IndexError):
+        pass
     return True
 
 
@@ -197,7 +206,8 @@ def descends_from(pid: int, roots, parent_of=ppid_of) -> bool:
 class YieldRequest:
     """Somebody is waiting on this memory, and is asking rather than taking.
 
-    vramux cannot revoke a lease. It does not own the holder's process, the
+    vramux does not revoke a lease by itself (an operator can: `Broker.revoke`).
+    It does not own the holder's process, the
     allocation is not its to free, and a broker that pretended otherwise would
     be lying about the one thing it is for. So tier 3 of the eviction order is
     a request with a deadline, and the deadline is a *reporting* boundary: when
@@ -261,6 +271,9 @@ class Lease:
     # one set is still a lease: nothing here takes memory, and a holder that
     # ignores the request holds exactly what it held before.
     yield_request: Optional["YieldRequest"] = None
+    # An operator dumped this lease. The holder learns it on its next heartbeat
+    # and is expected to stop; see `Broker.revoke`.
+    revoked: bool = False
 
     def expired(self, now: float) -> bool:
         return now >= self.expires_at
@@ -289,6 +302,7 @@ class Lease:
             # and no second connection: the heartbeat is already there, and a
             # holder that is not heartbeating is about to expire anyway.
             "yield": self.yield_request.to_json() if self.yield_request else None,
+            "revoked": self.revoked,
         }
 
 
@@ -732,6 +746,105 @@ class Broker:
                 "nothing", lease.id, lease.owner, lease.mb,
                 now - request.requested_at, request.by,
             )
+
+    # ---- revoke ---------------------------------------------------------------
+
+    def find(self, ref: str) -> Lease:
+        """A lease by id, or by owner when exactly one lease has that owner."""
+        lease = self._leases.get(ref)
+        if lease is not None:
+            return lease
+        named = [l for l in self._leases.values() if l.owner == ref]
+        if len(named) == 1:
+            return named[0]
+        if named:
+            raise InvalidRequest(
+                f"{len(named)} leases are owned by {ref!r}: "
+                + ", ".join(l.id for l in named)
+            )
+        raise UnknownLease(f"no such lease: {ref}")
+
+    def _holder_pids(self, lease: Lease) -> List[int]:
+        """The lease's registered pids and everything running under them,
+        leaves first so a wrapper is signalled after the command it runs."""
+        roots = set(lease.pids)
+        found = []
+        try:
+            candidates = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+        except OSError:
+            candidates = []
+        for pid in candidates:
+            if pid not in roots and roots and descends_from(pid, roots):
+                found.append(pid)
+        return found + [p for p in lease.pids if p > 1]
+
+    async def revoke(self, ref: str, grace: float = 5.0) -> dict:
+        """Dump a lease: stop its holder and give the memory back.
+
+        This is the operator's override for a holder that ignored a yield
+        request. It is deliberately not something the broker does by itself.
+        Three things happen, in order: the lease is marked revoked, so a
+        wrapper that is still heartbeating stops its command on the next beat;
+        the holder's process tree is sent SIGTERM and, after `grace` seconds,
+        SIGKILL; and the lease is dropped once nothing is left to signal. A
+        process this user may not signal (a holder running as somebody else)
+        is reported as `denied` and keeps the lease on the books, because the
+        card still reads occupied and handing it out would be the lie this
+        module exists to avoid.
+        """
+        async with self._lock:
+            lease = self.find(ref)
+            lease.revoked = True
+            self._save()
+        signalled: List[int] = []
+        denied: List[int] = []
+
+        def send(sig) -> None:
+            for pid in self._holder_pids(lease):
+                if pid in denied:
+                    continue
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    continue
+                except PermissionError:
+                    denied.append(pid)
+                    continue
+                if pid not in signalled:
+                    signalled.append(pid)
+
+        send(signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and any(
+                _pid_alive(p) for p in signalled):
+            await asyncio.sleep(0.1)
+        if any(_pid_alive(p) for p in signalled):
+            send(signal.SIGKILL)
+            await asyncio.sleep(0.2)
+        survivors = [p for p in signalled if _pid_alive(p)]
+        released = not denied and not survivors
+        if released:
+            async with self._lock:
+                if self._leases.pop(lease.id, None) is not None:
+                    self._save()
+        log.warning(
+            "revoked %s (%s), %d MiB: signalled %s, denied %s, %s",
+            lease.id, lease.owner, lease.mb, signalled, denied,
+            "released" if released else "lease kept until the holder is gone",
+        )
+        return {"lease": lease.id, "owner": lease.owner, "signalled": signalled,
+                "denied": denied, "released": released}
+
+    async def dump(self, grace: float = 5.0) -> List[dict]:
+        """Revoke every lease there is, so nobody needs to know a name.
+
+        Each is revoked by id, in parallel: the grace period is waited once,
+        not once per holder.
+        """
+        ids = [l.id for l in self.leases]
+        results = await asyncio.gather(
+            *(self.revoke(i, grace=grace) for i in ids), return_exceptions=True)
+        return [r for r in results if isinstance(r, dict)]
 
     # ---- release, renew -------------------------------------------------------
 
