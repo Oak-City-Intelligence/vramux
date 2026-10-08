@@ -1316,15 +1316,28 @@ class ResidencyArbiter:
                         continue
                     if self._residents.get(resident.tag) is not resident:
                         continue
+                    # The list was drawn before the lock. A backend still
+                    # starting is registered with no use yet, and the load
+                    # holding the lock may have finished since: read it again.
+                    timeout = self._effective_idle_timeout(resident)
+                    if timeout <= 0 or time.monotonic() - resident.last_use <= timeout:
+                        continue
+                    # Jobs that bypass the router are work, not idleness.
+                    if await self._busy_jobs(resident) > 0:
+                        resident.last_use = time.monotonic()
+                        continue
                     log.info(
                         "idle timeout (%.0fs), unloading %s",
-                        self._effective_idle_timeout(resident), resident.tag,
+                        timeout, resident.tag,
                     )
                     await self._stop_resident(resident)
                 for resident in dead:
                     # Died on its own — reap the bookkeeping so a later acquire
                     # does not reuse a corpse.
-                    if self._residents.get(resident.tag) is resident:
+                    if (
+                        self._residents.get(resident.tag) is resident
+                        and not resident.backend.alive()
+                    ):
                         log.warning("backend for %s is gone — reaping", resident.tag)
                         await self._stop_resident(resident)
                 await self._restore_displaced()
