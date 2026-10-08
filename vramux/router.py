@@ -910,6 +910,11 @@ class Router:
         spec = self.registry.get(tag)
         if not spec:
             return web.json_response({"error": f"model '{tag}' not found"}, status=404)
+        if spec.private:
+            return web.json_response(
+                {"error": f"{tag} is private: reach it on its own port, not through vramux"},
+                status=403,
+            )
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return web.json_response(
                 {"error": "websockets are not proxied; use the backend's own port"},

@@ -80,6 +80,10 @@ not defended.
   seconds, counting from when it came up. A client that loads it and then
   uploads and queues is not beaten to the card by a request already parked
   behind the load
+- `private: true` keeps the backend's content behind its own port: vramux has
+  no authentication, so `/m/{tag}/...` answers 403 rather than hand any local
+  caller what a firewall rule on that port refuses them, and the entry cannot
+  take `jobs:`. Loading and evicting it work as for any model
 - render jobs, for a workflow-server entry with `jobs: comfy`: the card is
   shared between language models and renders in time slices, not flipped per
   request. `POST /gpu/jobs {model, workflows: [...]}` (or `workflow: {...}`)

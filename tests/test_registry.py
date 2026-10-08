@@ -257,6 +257,7 @@ def test_render_bounds_default_to_off(isolated_registry, tmp_path):
     ({"jobs": "comfy", "llm_latency_bound": True}, "llm_latency_bound must be a number"),
     ({"jobs": "a1111"}, "jobs must be one of comfy"),
     ({"render_batch_trigger": 3}, "render_batch_trigger is set but jobs is not"),
+    ({"jobs": "comfy", "private": True}, "jobs cannot be set on a private entry"),
 ])
 def test_a_bad_render_field_rejects_the_model_by_name(
     isolated_registry, tmp_path, caplog, fields, needle,
@@ -280,3 +281,13 @@ def test_jobs_on_a_llama_server_entry_is_refused(isolated_registry, tmp_path, ca
         reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
     assert reg.get("a:1") is None
     assert "a:1: jobs needs a docker-kind entry" in caplog.text
+
+
+def test_private_is_read_and_defaults_off(isolated_registry, tmp_path):
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "mine:1": _stack(tmp_path, private=True),
+        "shared:1": _stack(tmp_path),
+    })
+    reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    assert reg.get("mine:1").private is True
+    assert reg.get("shared:1").private is False

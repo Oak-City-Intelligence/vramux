@@ -166,6 +166,13 @@ class ModelSpec:
     # the job it was about to receive. None = displaceable the moment its
     # queue reads empty, as before.
     lend_after: Optional[float] = None
+    # Its content is for whoever the backend's own port admits, not for every
+    # caller of vramux. vramux has no authentication, so `/m/{tag}/...` would
+    # hand any local user what a firewall rule on the backend's port keeps
+    # from them; a private model refuses that route, and cannot take jobs,
+    # whose listing shows workflows and outputs to every caller. Loading and
+    # evicting it are unchanged: they move the card, not the content.
+    private: bool = False
     # --- render jobs (see `scheduler.py`) -------------------------------------
     # `jobs: comfy` makes this model take batches of workflows on
     # `/gpu/jobs`, run by the scheduler that hands it the whole card in time
@@ -339,6 +346,9 @@ def _job_fields(tag: str, entry: Dict) -> Optional[Dict]:
         if entry.get("kind", KIND_LLAMA_SERVER) != KIND_DOCKER:
             bad("jobs", "needs a docker-kind entry (the workflow server)")
             return None
+        if entry.get("private"):
+            bad("jobs", "cannot be set on a private entry (the job API shows every caller its workflows and outputs)")
+            return None
         out["jobs"] = jobs
     for name, typ, floor in (
         ("render_start_deadline", float, 0),
@@ -418,6 +428,7 @@ class ModelRegistry:
                         busy_path=(str(entry["busy_path"]) if entry.get("busy_path") else None),
                         restore_after=(float(entry["restore_after"]) if entry.get("restore_after") is not None else None),
                         lend_after=(float(entry["lend_after"]) if entry.get("lend_after") is not None else None),
+                        private=bool(entry.get("private", False)),
                         weights_dir=(Path(entry["weights_dir"]).expanduser() if entry.get("weights_dir") else None),
                         quantization=entry.get("quantization", "unknown"),
                         family=entry.get("family"),
@@ -452,6 +463,7 @@ class ModelRegistry:
                     vram_mb=(int(entry["vram_mb"]) if entry.get("vram_mb") is not None else None),
                     exclusive=bool(entry.get("exclusive", False)),
                     priority=(int(entry["priority"]) if entry.get("priority") is not None else None),
+                    private=bool(entry.get("private", False)),
                 )
         # Drop auto-discovered specs whose GGUF is already covered by YAML —
         # keeps the listed-tags clean and avoids ugly filename-derived names.

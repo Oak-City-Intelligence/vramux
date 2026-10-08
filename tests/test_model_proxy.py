@@ -176,6 +176,30 @@ async def test_model_proxy_admits_then_forwards_verbatim():
     }
 
 
+async def test_model_proxy_refuses_a_private_model_without_loading_it():
+    reached = []
+
+    async def upstream_handler(request: web.Request):
+        reached.append(request.path_qs)
+        return web.json_response({})
+
+    up = web.Application()
+    up.router.add_route("*", "/{p:.*}", upstream_handler)
+    async with TestServer(up) as upstream:
+        arbiter = _RealUpstreamArbiter(str(upstream.make_url("")).rstrip("/"))
+        reg = ModelRegistry()
+        s = spec("img:1")
+        s.private = True
+        reg._specs = {"img:1": s}  # noqa: SLF001
+        app = make_app(reg, arbiter)
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.get("/m/img:1/view?filename=x.png")
+            assert resp.status == 403
+            assert "private" in (await resp.json())["error"]
+    assert reached == [], "nothing reaches the backend"
+    assert arbiter.current_tag is None, "a refused request does not load it"
+
+
 async def test_model_proxy_unknown_tag_is_404():
     arbiter = FakeArbiter()
     app = make_app(ModelRegistry(), arbiter)
