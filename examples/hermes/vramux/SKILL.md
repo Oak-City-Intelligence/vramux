@@ -53,8 +53,8 @@ In short:
 - Renders start when vramux hands the card over, which can take a few
   minutes; your next reply afterwards is slow while your model reloads
   (§3). Queue every prompt you need at once, not one per turn.
-- A failure shows up in the prompt's history status. A 403 from a private
-  stack means you are not on its list, by design.
+- A failure shows up in the prompt's history status. A 404 "model not found"
+  from a private stack means you are not on its list, by design.
 - Do not load it with `/api/generate` (refused with 409), do not use
   `/m/` or `/gpu/evict` for it, do not lease around it, do not `docker`
   or `nvidia-smi`, and do not call the stack's internal port.

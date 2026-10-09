@@ -21,7 +21,8 @@ What to expect:
   handover; one prompt per turn costs one each.
 - A failure shows up in the prompt's history: `status.status_str` is
   `"error"` and `status.messages` says why.
-- A private stack answers 403 to anyone not on its list. That is by design.
+- A private stack answers 404 "model not found" to anyone not on its list,
+  as if it did not exist. That is by design.
   Do not look for another way in.
 
 Do not: load or evict the stack, take a lease for it, call

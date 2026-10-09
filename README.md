@@ -92,17 +92,26 @@ not defended.
   table (`/proc/net/tcp` and `tcp6`: the client socket's owner) and checks it
   on every route that names the entry: its front, `/m/`, load and unload,
   `/api/show`, `/gpu/evict`, every `/gpu/jobs` route including the window, and
-  chat and completion requests. Anybody else gets 403 with a body that names
-  nothing but the tag they asked for. The listings leave it out for them:
+  chat and completion requests. Anybody else is answered exactly as if the
+  tag did not exist (404 "model not found", or that route's own answer for a
+  missing name), so a refusal does not reveal the entry. The listings leave
+  it out for them, and the leases whose owner names it:
   `/api/tags`, `/v1/models`, `/api/ps`, `/gpu/jobs`, and its rows in
   `/gpu/state` and `/gpu/events` (a process it owns stays on the card's list,
   owner "private", because its memory is real). A caller whose uid cannot be
   found — the table unreadable, a client in another network namespace — is
-  refused. Root is not implied: list 0 if root should get in. With
+  refused. Root is not implied: list 0 if root should get in. A forwarder
+  running as root (docker-proxy, socat, `ssh -L`) owns the socket vramux
+  sees, so whoever connects through one is attributed to root. With
   `allow_uids` set a private entry may take `jobs:` and a `front_port`, and
   `/m/` answers the listed users. `private: true` without it keeps the old
   meaning. An entry without `allow_uids` is never checked, and no request
-  reads the socket table unless some entry has one
+  reads the socket table unless some entry has one. Identity is checked only
+  at vramux: the backend's own port must be guarded separately — not
+  published at all (reachable on a docker network vramux shares), or an
+  nftables rule matching `meta skuid` that admits vramux's user alone.
+  Published on loopback without one, any local user reaches the stack
+  directly
 - render jobs, for a workflow-server entry with `jobs: comfy`: the card is
   shared between language models and renders in time slices, not flipped per
   request. `POST /gpu/jobs {model, workflows: [...]}` (or `workflow: {...}`)
@@ -165,7 +174,9 @@ not defended.
   `restore_after` and `lend_after` are refused beside `front_port` — both
   exist to keep or bring back a stack that is now stopped on purpose. In
   practice the front takes the stack's old port, and the stack's own `port:`
-  moves to one only vramux uses, so a client changes nothing. Copies and
+  moves to one only vramux uses, so a client changes nothing. For a private
+  entry that port must be guarded (see `allow_uids`): loopback alone is
+  every local user. Copies and
   held uploads live under `vramux/standin/` in the XDG state dir (or
   `VRAMUX_STANDIN_DIR`), mode 0700, and outputs go when their job is
   forgotten. vramux never reads the stack's own directories

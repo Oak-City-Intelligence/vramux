@@ -150,13 +150,21 @@ models:
   # stopped, and every POST /prompt a render job. Polling it never moves the
   # card, and the stack is stopped after every render. Give the front the
   # port clients already use and move the stack's own `port` to one nothing
-  # else does (publish it on loopback only, or not at all beyond vramux).
+  # else uses.
+  #
+  # For a private stack, guard that port: identity is only checked at
+  # vramux, and a port published on loopback is reachable by every local
+  # user. Either do not publish it (vramux reaches the stack on a docker
+  # network), or add an nftables output rule that drops connections to it
+  # unless `meta skuid` is vramux's user.
   # `restore_after` and `lend_after` are refused here: the stack runs only
   # while work is queued.
   #
   # `allow_uids` makes it private to the local users listed, by uid, read off
-  # each caller's socket: they reach it on every route, everybody else gets
-  # 403 and does not see it listed. Root is not implied — list 0 to let it in.
+  # each caller's socket: they reach it on every route, everybody else is
+  # answered as if it did not exist (404) and does not see it listed. Root is
+  # not implied — list 0 to let it in. Connections through a forwarder that
+  # runs as root (docker-proxy, socat, ssh -L) count as root.
   #imagestack-private:1:
   #  kind: docker
   #  compose_file: /path/to/image-stack/docker-compose.yml
