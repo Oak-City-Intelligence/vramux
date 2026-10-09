@@ -291,3 +291,65 @@ def test_private_is_read_and_defaults_off(isolated_registry, tmp_path):
     reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
     assert reg.get("mine:1").private is True
     assert reg.get("shared:1").private is False
+
+
+# ---- allow_uids and front_port ------------------------------------------------
+
+
+@pytest.mark.parametrize("fields, needle", [
+    ({"allow_uids": []}, "allow_uids must be a non-empty list"),
+    ({"allow_uids": 1000}, "allow_uids must be a non-empty list"),
+    ({"allow_uids": [1000, "root"]}, "allow_uids must be a non-empty list"),
+    ({"allow_uids": [True]}, "allow_uids must be a non-empty list"),
+    ({"allow_uids": [-1]}, "allow_uids must be a non-empty list"),
+    ({"front_port": 8190}, "front_port needs jobs: comfy"),
+    ({"jobs": "comfy", "front_port": "8190"}, "front_port must be a port number"),
+    ({"jobs": "comfy", "front_port": 70000}, "front_port must be a port number"),
+    ({"jobs": "comfy", "front_port": 8188}, "front_port must differ from port"),
+    ({"jobs": "comfy", "front_port": 8190, "restore_after": 60}, "cannot be set with restore_after"),
+    ({"jobs": "comfy", "front_port": 8190, "lend_after": 60}, "cannot be set with lend_after"),
+    # The front needs jobs, and jobs on a private entry need allow_uids: a
+    # private front open to every local user cannot be configured.
+    ({"jobs": "comfy", "front_port": 8190, "private": True},
+     "jobs cannot be set on a private entry without allow_uids"),
+])
+def test_a_bad_access_field_rejects_the_model_by_name(
+    isolated_registry, tmp_path, caplog, fields, needle,
+):
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "img:1": _stack(tmp_path, **fields),
+        "other:1": _stack(tmp_path),
+    })
+    with caplog.at_level("ERROR", logger="vramux.registry"):
+        reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    assert reg.get("img:1") is None, "a bad field refuses the entry, it is not ignored"
+    assert reg.get("other:1") is not None
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.getMessage().startswith("img:1: ") and needle in record.getMessage()
+
+
+def test_two_entries_cannot_share_a_front_port(isolated_registry, tmp_path, caplog):
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "a:1": _stack(tmp_path, jobs="comfy", front_port=8190),
+        "b:1": _stack(tmp_path, jobs="comfy", front_port=8190, port=8189),
+    })
+    with caplog.at_level("ERROR", logger="vramux.registry"):
+        reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    assert reg.get("a:1").front_port == 8190
+    assert reg.get("b:1") is None
+    assert "b:1: front_port 8190 is already the front of a:1" in caplog.text
+
+
+def test_allow_uids_makes_an_entry_private_and_lets_it_take_jobs(isolated_registry, tmp_path):
+    blob = gguf(tmp_path / "m", "a.gguf")
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "img:1": _stack(tmp_path, jobs="comfy", front_port=8190, allow_uids=[0, 1000]),
+        "also:1": _stack(tmp_path, jobs="comfy", private=True, allow_uids=[1000], port=8191),
+        "chat:1": {"gguf": str(blob), "allow_uids": [1001]},
+    })
+    reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    img = reg.get("img:1")
+    assert img.private and img.allow_uids == frozenset({0, 1000})
+    assert img.jobs == "comfy" and img.front_port == 8190
+    assert reg.get("also:1").jobs == "comfy"
+    assert reg.get("chat:1").private and reg.get("chat:1").allow_uids == frozenset({1001})

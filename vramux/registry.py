@@ -173,6 +173,19 @@ class ModelSpec:
     # whose listing shows workflows and outputs to every caller. Loading and
     # evicting it are unchanged: they move the card, not the content.
     private: bool = False
+    # The local users who may reach this model through vramux, by uid, read
+    # off the caller's socket (`peers.py`). Set, it makes the entry private,
+    # and it is what lets a private entry be reached at all: every route that
+    # names the tag — `/m/`, load, evict, jobs, the front, the listings and
+    # the card's state — answers these uids and refuses everybody else,
+    # including root unless 0 is listed. None = no identity check.
+    allow_uids: Optional[frozenset] = None
+    # Loopback port where vramux stands in for this workflow server at root
+    # paths (`standin.py`): it answers from snapshots and the job store while
+    # the stack is stopped, proxies while it runs, and turns `POST /prompt`
+    # into a render job. Needs `jobs: comfy`; the stack's own `port` then
+    # moves to one nothing else uses.
+    front_port: Optional[int] = None
     # --- render jobs (see `scheduler.py`) -------------------------------------
     # `jobs: comfy` makes this model take batches of workflows on
     # `/gpu/jobs`, run by the scheduler that hands it the whole card in time
@@ -346,8 +359,8 @@ def _job_fields(tag: str, entry: Dict) -> Optional[Dict]:
         if entry.get("kind", KIND_LLAMA_SERVER) != KIND_DOCKER:
             bad("jobs", "needs a docker-kind entry (the workflow server)")
             return None
-        if entry.get("private"):
-            bad("jobs", "cannot be set on a private entry (the job API shows every caller its workflows and outputs)")
+        if entry.get("private") and not entry.get("allow_uids"):
+            bad("jobs", "cannot be set on a private entry without allow_uids (the job API would show every caller its workflows and outputs)")
             return None
         out["jobs"] = jobs
     for name, typ, floor in (
@@ -372,6 +385,54 @@ def _job_fields(tag: str, entry: Dict) -> Optional[Dict]:
             bad(name, f"must be at least {floor}, got {value!r}")
             return None
         out[name] = typ(value)
+    return out
+
+
+def _access_fields(tag: str, entry: Dict, fronts: Dict[int, str]) -> Optional[Dict]:
+    """`allow_uids` and `front_port`, typed, or None if either is bad.
+
+    Refused rather than ignored for the reason `_job_fields` gives: an
+    allow list that silently reads as "nobody checks" is a private stack
+    open to every local user. `fronts` is the front ports already taken by
+    earlier entries.
+    """
+    out: Dict = {}
+
+    def bad(field_name: str, why: str) -> None:
+        log.error("%s: %s %s — entry skipped", tag, field_name, why)
+
+    uids = entry.get("allow_uids")
+    if uids is not None:
+        if (
+            not isinstance(uids, list) or not uids
+            or any(isinstance(u, bool) or not isinstance(u, int) or u < 0 for u in uids)
+        ):
+            bad("allow_uids", f"must be a non-empty list of uids (whole numbers), got {uids!r}")
+            return None
+        out["allow_uids"] = frozenset(uids)
+    front = entry.get("front_port")
+    if front is not None:
+        if isinstance(front, bool) or not isinstance(front, int) or not 0 < front < 65536:
+            bad("front_port", f"must be a port number, got {front!r}")
+            return None
+        if entry.get("jobs") != "comfy":
+            bad("front_port", "needs jobs: comfy (the front turns POST /prompt into a render job)")
+            return None
+        for other in ("restore_after", "lend_after"):
+            # The stack is stopped after every flip back; a timer that brings
+            # it back, or holds the card for a client that will never queue on
+            # it directly, would undo exactly that.
+            if entry.get(other) is not None:
+                bad("front_port", f"cannot be set with {other} (the stack runs only while "
+                                  f"work is queued for it)")
+                return None
+        if entry.get("port") is not None and int(entry["port"]) == front:
+            bad("front_port", "must differ from port (the stack moves to its own port behind it)")
+            return None
+        if front in fronts:
+            bad("front_port", f"{front} is already the front of {fronts[front]}")
+            return None
+        out["front_port"] = front
     return out
 
 
@@ -409,11 +470,19 @@ class ModelRegistry:
                 spec = specs.get(tag)
                 if spec is not None:
                     spec.ctx_size = int(ctx)
+            fronts: Dict[int, str] = {}
             for tag, entry in (data.get("models") or {}).items():
                 kind = entry.get("kind", KIND_LLAMA_SERVER)
                 job_fields = _job_fields(tag, entry)
                 if job_fields is None:
                     continue
+                access = _access_fields(tag, entry, fronts)
+                if access is None:
+                    continue
+                if access.get("front_port") is not None:
+                    fronts[access["front_port"]] = tag
+                # allow_uids makes an entry private: it names who may see it.
+                private = bool(entry.get("private", False)) or "allow_uids" in access
                 if kind == KIND_DOCKER:
                     specs[tag] = ModelSpec(
                         tag=tag,
@@ -428,7 +497,8 @@ class ModelRegistry:
                         busy_path=(str(entry["busy_path"]) if entry.get("busy_path") else None),
                         restore_after=(float(entry["restore_after"]) if entry.get("restore_after") is not None else None),
                         lend_after=(float(entry["lend_after"]) if entry.get("lend_after") is not None else None),
-                        private=bool(entry.get("private", False)),
+                        private=private,
+                        **access,
                         weights_dir=(Path(entry["weights_dir"]).expanduser() if entry.get("weights_dir") else None),
                         quantization=entry.get("quantization", "unknown"),
                         family=entry.get("family"),
@@ -463,7 +533,8 @@ class ModelRegistry:
                     vram_mb=(int(entry["vram_mb"]) if entry.get("vram_mb") is not None else None),
                     exclusive=bool(entry.get("exclusive", False)),
                     priority=(int(entry["priority"]) if entry.get("priority") is not None else None),
-                    private=bool(entry.get("private", False)),
+                    private=private,
+                    **access,
                 )
         # Drop auto-discovered specs whose GGUF is already covered by YAML —
         # keeps the listed-tags clean and avoids ugly filename-derived names.
