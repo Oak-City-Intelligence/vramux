@@ -405,8 +405,8 @@ class Front:
         if spec is None or spec.front_port is None or self.scheduler is None or \
                 self.scheduler.standin is None:
             return web.json_response({"error": f"{self.tag} is not fronted"}, status=404)
-        if not self.router.allowed(request, spec):
-            return self.router.refused(spec)
+        if self.router.hidden(request, spec):
+            return self.router.not_found(self.tag)
         rest = "/" + (path if path is not None else request.match_info.get("path", ""))
         route = rest[4:] if rest.startswith("/api/") else rest
         method = request.method

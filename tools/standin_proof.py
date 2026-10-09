@@ -379,7 +379,9 @@ def probe_refusals(args, c: Checks) -> None:
     wf = {"1": {"class_type": "EmptyLatentImage",
                 "inputs": {"width": 64, "height": 64, "batch_size": 1}}}
 
-    def refused(what, method, url, body=None, ok=(403,)):
+    # A stranger is answered as if the entry did not exist (404), or with a
+    # 403 on the few routes a private entry refuses everybody.
+    def refused(what, method, url, body=None, ok=(403, 404)):
         status, raw = http(method, url, body, timeout=30)
         c.check(status in ok, f"{what} refused", f"{status} {raw[:100]!r}")
 
@@ -388,7 +390,7 @@ def probe_refusals(args, c: Checks) -> None:
     refused("front POST /prompt", "POST", f"{f}/prompt", {"prompt": wf})
     body, ctype = multipart("image", "intruder.png", tiny_png(), {"overwrite": "true"})
     status, raw = http("POST", f"{f}/upload/image", body, ctype=ctype, timeout=30)
-    c.check(status == 403, "front POST /upload/image refused", f"{status} {raw[:100]!r}")
+    c.check(status in (403, 404), "front POST /upload/image refused", f"{status} {raw[:100]!r}")
     refused(f"GET /m/{tag}/system_stats", "GET", f"{v}/m/{tag}/system_stats")
     refused(f"POST /m/{tag}/prompt", "POST", f"{v}/m/{tag}/prompt", {"prompt": wf})
     refused(f"/api/generate {{model: {tag}}} (load)", "POST", f"{v}/api/generate",

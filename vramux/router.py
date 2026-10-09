@@ -297,12 +297,15 @@ class Router:
                      f"POST /gpu/jobs/window",
         }, status=409)
 
+    def hidden(self, request, spec) -> bool:
+        """True when `spec` must look, to this caller, like a name that does
+        not exist: every route then answers exactly as it would for a missing
+        one, so a refusal does not tell a stranger the entry is there."""
+        return spec is not None and not self.allowed(request, spec)
+
     @staticmethod
-    def refused(spec) -> web.Response:
-        """403, naming only what the caller itself asked for."""
-        return web.json_response(
-            {"error": f"{spec.tag} is not available to this caller"}, status=403,
-        )
+    def not_found(name: str) -> web.Response:
+        return web.json_response({"error": f"model '{name}' not found"}, status=404)
 
     def _visible_state(self, payload: Optional[dict], visible) -> Optional[dict]:
         """`/gpu/state` with every row a caller may not see taken out.
@@ -365,11 +368,9 @@ class Router:
     async def show(self, request: web.Request) -> web.Response:
         body = await request.json()
         name = body.get("name") or body.get("model") or ""
-        spec = self._resolve_spec(name)
-        if not spec:
-            return web.json_response({"error": f"model '{name}' not found"}, status=404)
-        if not self.allowed(request, spec):
-            return self.refused(spec)
+        spec = self._resolve_spec(name, request)
+        if not spec or self.hidden(request, spec):
+            return self.not_found(name)
         return web.json_response({
             "modelfile": f"FROM {spec.gguf_path or spec.weights_dir or spec.tag}\n",
             "parameters": f"num_ctx {spec.ctx_size}\n",
@@ -604,10 +605,8 @@ class Router:
         if not isinstance(model, str):
             return web.json_response({"error": "model must be a string"}, status=400)
         spec = self.registry.get(model)
-        if spec is None:
+        if spec is None or self.hidden(request, spec):
             return web.json_response({"error": f"model '{model}' not found"}, status=400)
-        if not self.allowed(request, spec):
-            return self.refused(spec)
         if not spec.jobs:
             return web.json_response(
                 {"error": f"{spec.tag} does not take jobs (no `jobs:` in its config)"},
@@ -647,10 +646,8 @@ class Router:
             return refusal
         store = self.scheduler.store
         job = store.get(request.match_info["job_id"])
-        if job is None:
+        if job is None or self.hidden(request, self.registry.get(job.model)):
             return web.json_response({"error": "no such job"}, status=404)
-        if not self.allowed(request, self.registry.get(job.model)):
-            return self.refused(self.registry.get(job.model))
         if request.query.get("wait") not in (None, "", "0", "false"):
             try:
                 timeout = float(request.query.get("timeout", JOB_WAIT_DEFAULT))
@@ -676,10 +673,8 @@ class Router:
         if (refusal := self._jobs_disabled()) is not None:
             return refusal
         job = self.scheduler.store.get(request.match_info["job_id"])
-        if job is None:
+        if job is None or self.hidden(request, self.registry.get(job.model)):
             return web.json_response({"error": "no such job"}, status=404)
-        if not self.allowed(request, self.registry.get(job.model)):
-            return self.refused(self.registry.get(job.model))
         self.scheduler.store.cancel(job)
         self.scheduler.wake()
         return web.json_response(self._job_body(job))
@@ -702,12 +697,10 @@ class Router:
         if not isinstance(model, str):
             return web.json_response({"error": "model must be a string"}, status=400)
         spec = self.scheduler.job_spec(model)
-        if spec is None:
+        if spec is None or self.hidden(request, spec):
             return web.json_response(
                 {"error": f"model '{model}' is not a model that takes jobs"}, status=400,
             )
-        if not self.allowed(request, spec):
-            return self.refused(spec)
         jobs, minutes = body.get("jobs"), body.get("minutes")
         try:
             if (jobs is None) == (minutes is None):
@@ -729,9 +722,9 @@ class Router:
             return refusal
         window = self.scheduler.window
         if window is not None:
-            spec = self.registry.get(window["model"])
-            if not self.allowed(request, spec):
-                return self.refused(spec)
+            if self.hidden(request, self.registry.get(window["model"])):
+                # As if no window were open.
+                return web.json_response({"closed": False})
         return web.json_response({"closed": self.scheduler.close_window()})
 
     # ---- leases ---------------------------------------------------------------
@@ -825,9 +818,12 @@ class Router:
         tag = body.get("tag") or ""
         if not tag:
             return web.json_response({"error": "tag is required"}, status=400)
-        spec = self.registry.get(tag)
-        if not self.allowed(request, spec):
-            return self.refused(spec)
+        if self.hidden(request, self.registry.get(tag)):
+            return web.json_response({"error": f"{tag} is not resident"}, status=404)
+        if self._scheduler_holds(tag):
+            # Evicting it would stop a render mid-workflow after the drain
+            # timeout; the scheduler gives the card back when the batch ends.
+            return self._held(tag)
         evicted = await self.arbiter.evict(tag)
         if not evicted:
             return web.json_response({"error": f"{tag} is not resident"}, status=404)
@@ -840,7 +836,7 @@ class Router:
     async def delete(self, _request: web.Request) -> web.Response:
         return web.json_response({"status": "success"})
 
-    def _resolve_spec(self, model: str):
+    def _resolve_spec(self, model: str, request=None):
         """Map a request's model name to a ModelSpec.
 
         The sentinel ``"auto"`` means "serve with whatever model is currently
@@ -848,23 +844,42 @@ class Router:
         (compression, title-gen, session-search) use it so they ride the live
         model instead of thrashing the card. When the server is idle (nothing
         loaded) it falls back to the first registered model — which is the
-        small/fast one by convention, a sensible default for side tasks."""
+        small/fast one by convention, a sensible default for side tasks.
+
+        Never a fronted stack — it is the scheduler's to start, and mid-render
+        it is the hottest resident — and never an entry this caller may not
+        see. Either would turn a side task into a refusal instead of a park
+        behind the render."""
         if model == "auto":
-            cur = self.arbiter.current_spec
-            if cur is not None:
-                return cur
-            allspecs = self.registry.all()
-            return allspecs[0] if allspecs else None
+            def usable(spec) -> bool:
+                return spec.front_port is None and not self.hidden(request, spec)
+
+            for cur in self.arbiter.current_specs:
+                if usable(cur):
+                    return cur
+            return next((s for s in self.registry.all() if usable(s)), None)
         return self.registry.get(model)
+
+    def _scheduler_holds(self, tag: str) -> bool:
+        """Whether the render scheduler holds `tag` on the card right now."""
+        if self.arbiter.render_hold == tag:
+            return True
+        return any(r.tag == tag and r.scheduled for r in self.arbiter.residents)
+
+    @staticmethod
+    def _held(tag: str) -> web.Response:
+        return web.json_response(
+            {"error": f"{tag} is running render jobs; it is stopped when they finish — "
+                      f"try again then"},
+            status=409, headers={"Retry-After": "30"},
+        )
 
     async def chat(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         model = body.get("model", "")
-        spec = self._resolve_spec(model)
-        if not spec:
-            return web.json_response({"error": f"model '{model}' not found"}, status=404)
-        if not self.allowed(request, spec):
-            return self.refused(spec)
+        spec = self._resolve_spec(model, request)
+        if not spec or self.hidden(request, spec):
+            return self.not_found(model)
         if _is_unload_request(body):
             return await self._handle_unload(model, spec)
         if spec.front_port is not None:
@@ -904,11 +919,9 @@ class Router:
     async def generate(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         model = body.get("model", "")
-        spec = self._resolve_spec(model)
-        if not spec:
-            return web.json_response({"error": f"model '{model}' not found"}, status=404)
-        if not self.allowed(request, spec):
-            return self.refused(spec)
+        spec = self._resolve_spec(model, request)
+        if not spec or self.hidden(request, spec):
+            return self.not_found(model)
         if _is_unload_request(body):
             return await self._handle_unload(model, spec)
         if spec.front_port is not None:
@@ -943,11 +956,9 @@ class Router:
     async def embeddings(self, request: web.Request) -> web.Response:
         body = await request.json()
         model = body.get("model", "")
-        spec = self._resolve_spec(model)
-        if not spec:
-            return web.json_response({"error": f"model '{model}' not found"}, status=404)
-        if not self.allowed(request, spec):
-            return self.refused(spec)
+        spec = self._resolve_spec(model, request)
+        if not spec or self.hidden(request, spec):
+            return self.not_found(model)
         if spec.front_port is not None:
             return self.fronted(spec)
         try:
@@ -1002,6 +1013,8 @@ class Router:
         A tag that is not resident is a no-op that still answers `done`, which
         is what a client asking for memory it is not holding should hear.
         """
+        if spec is not None and self._scheduler_holds(spec.tag):
+            return self._held(spec.tag)
         if spec is None:
             await self.arbiter.stop()
         else:
@@ -1019,11 +1032,9 @@ class Router:
     async def openai_passthrough(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         model = body.get("model", "")
-        spec = self._resolve_spec(model)
-        if not spec:
-            return web.json_response({"error": f"model '{model}' not found"}, status=404)
-        if not self.allowed(request, spec):
-            return self.refused(spec)
+        spec = self._resolve_spec(model, request)
+        if not spec or self.hidden(request, spec):
+            return self.not_found(model)
         if spec.front_port is not None:
             return self.fronted(spec)
         try:
@@ -1071,15 +1082,13 @@ class Router:
         """
         tag = request.match_info["tag"]
         spec = self.registry.get(tag)
-        if not spec:
-            return web.json_response({"error": f"model '{tag}' not found"}, status=404)
+        if not spec or self.hidden(request, spec):
+            return self.not_found(tag)
         if spec.private and not spec.allow_uids:
             return web.json_response(
                 {"error": f"{tag} is private: reach it on its own port, not through vramux"},
                 status=403,
             )
-        if not self.allowed(request, spec):
-            return self.refused(spec)
         if spec.front_port is not None:
             # The same answers as its front port: polling never loads it.
             return await self.front(spec.tag).handle(request, request.match_info.get("path", ""))

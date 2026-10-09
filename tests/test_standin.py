@@ -418,16 +418,16 @@ async def test_a_socket_opened_while_stopped_reports_the_queue(rig):
 # ---- identity on the front -----------------------------------------------------------
 
 
-async def test_the_front_refuses_a_uid_it_does_not_list(rig):
+async def test_the_front_answers_a_uid_it_does_not_list_as_if_it_were_not_there(rig):
     r = await rig(allow_uids={4242})
     for uid in (1000, 0, None):
         r.caller.uid = uid
         for route in ("/system_stats", "/queue", "/history", "/api/object_info"):
             resp = await r.front.get(route)
-            assert resp.status == 403, (uid, route)
-            assert "llm" not in await resp.text()
-        assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 403
-        assert (await r.main.get(f"/m/{STACK}/queue")).status == 403
+            assert resp.status == 404, (uid, route)
+            assert await resp.json() == {"error": f"model '{STACK}' not found"}
+        assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 404
+        assert (await r.main.get(f"/m/{STACK}/queue")).status == 404
         with pytest.raises(aiohttp.WSServerHandshakeError):
             await r.front.ws_connect("/ws")
     assert r.store.all() == []
@@ -455,3 +455,35 @@ async def test_vramux_listens_on_the_front_port(rig):
         async with session.get(f"http://127.0.0.1:{port}/system_stats") as resp:
             assert resp.status == 200
             assert (await resp.json())["vramux"]["stack"] == "stopped"
+
+
+# ---- nothing but the scheduler moves a running render --------------------------------
+
+
+async def test_auto_never_resolves_to_a_fronted_stack(rig, monkeypatch):
+    r = await rig()
+    r.fake.gate = asyncio.Event()
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await until(lambda: r.router.front(STACK).up() is not None)
+    # The stack is the hottest resident and listed first; auto is the chat model.
+    assert r.router._resolve_spec("auto").tag == LLM
+    r.fake.gate.set()
+    await stopped_after_render(r)
+
+
+async def test_a_running_render_is_not_evicted_by_hand(rig, monkeypatch):
+    r = await rig()
+    r.fake.gate = asyncio.Event()
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await until(lambda: r.router.front(STACK).up() is not None)
+    for resp in (
+        await r.main.post("/gpu/evict", json={"tag": STACK}),
+        await r.main.post("/api/generate", json={"model": STACK, "keep_alive": 0}),
+    ):
+        assert resp.status == 409 and resp.headers["Retry-After"]
+    assert STACK in {x.tag for x in r.arbiter.residents}
+    r.fake.gate.set()
+    await stopped_after_render(r)
+    assert all(j.state == DONE for j in r.store.all())
