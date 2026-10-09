@@ -25,6 +25,7 @@ from vramux.scheduler import RENDER, Scheduler
 from vramux.standin import StandIn
 
 from test_identity import Caller
+from test_workflow import DEFS, basic, node
 from test_residency import spec
 from test_scheduler import STACK, FakeStack, Reg, StackArbiter, stack_spec, until
 
@@ -287,23 +288,8 @@ async def test_a_prompt_while_stopped_is_queued_and_its_id_runs_end_to_end(rig, 
     assert list(await (await r.front.get("/history?max_items=1")).json()) == [MINE_ID]
 
 
-UI_GRAPH = {"config": {}, "extra": {}, "groups": [], "id": "a1", "last_link_id": 1,
-            "last_node_id": 9, "links": [[1, 3, 0, 9, 0, "IMAGE"]], "revision": 0, "version": 0.4,
-            "nodes": [{"id": 3, "type": "KSampler"}, {"id": 9, "type": "SaveImage"}]}
-
-
 async def test_a_prompt_the_server_would_refuse_is_refused_at_once_and_queues_nothing(rig):
     r = await rig()
-    for path in ("/prompt", "/api/prompt"):
-        resp = await r.front.post(path, json={"prompt": UI_GRAPH})
-        assert resp.status == 400
-        body = await resp.json()
-        assert body["node_errors"] == {} and body["error"]["type"] == "invalid_prompt"
-        assert body["error"]["extra_info"] == {}
-        for key in ("message", "details"):
-            assert "UI workflow (saved graph), not an API-format prompt" in body["error"][key]
-            assert "Export (API)" in body["error"][key]
-
     no_class = await (await r.front.post("/prompt", json={"prompt": {
         "3": {"inputs": {}, "_meta": {"title": "Sampler"}}}})).json()
     assert no_class["error"] == {
@@ -573,6 +559,74 @@ async def test_a_socket_opened_while_stopped_reports_the_queue(rig):
     assert r.arbiter.events == [f"start:{LLM}"]
 
 
+# ---- saved graphs ---------------------------------------------------------------------
+
+
+def saved():
+    wf = basic()
+    wf["nodes"][5]["widgets_values"] = ["cats"]
+    return wf
+
+
+async def test_a_saved_workflow_waits_for_node_definitions_and_queues_nothing(rig):
+    r = await rig()
+    for path in ("/prompt", "/api/prompt"):
+        resp = await r.front.post(path, json={"prompt": saved()})
+        assert resp.status == 503 and resp.headers["Retry-After"]
+        assert "node definitions" in (await resp.json())["error"]
+    for path in ("/workflow/convert", "/api/workflow/convert"):
+        resp = await r.front.post(path, json=saved())
+        assert resp.status == 503 and resp.headers["Retry-After"]
+    assert r.store.all() == []
+    assert r.arbiter.events == [f"start:{LLM}"], "the card never moved"
+
+
+async def test_a_saved_workflow_is_converted_then_queued_or_only_converted(rig, monkeypatch):
+    r = await rig()
+    r.standin._keep_snapshot(r.stack, {"/object_info": DEFS})
+    converted = await r.front.post("/workflow/convert", json=saved())
+    assert converted.status == 200
+    body = await converted.json()
+    assert set(body) == {"prompt"}
+    prompt = body["prompt"]
+    assert prompt["3"]["inputs"]["seed"] == 42 and prompt["6"]["inputs"]["images"] == ["5", 0]
+    wrapped = await r.front.post("/api/workflow/convert", json={"workflow": saved()})
+    assert (await wrapped.json()) == body
+    not_saved = await r.front.post("/workflow/convert", json={"prompt": prompt})
+    assert not_saved.status == 400
+    assert r.store.all() == [], "converting queues nothing"
+
+    queued = await (await r.front.post("/prompt", json={"prompt": saved(),
+                                                        "client_id": "agent-1"})).json()
+    assert queued["node_errors"] == {}
+    pending = (await (await r.front.get("/queue")).json())["queue_pending"]
+    assert [(row[1], row[2]) for row in pending] == [(queued["prompt_id"], prompt)]
+    assert r.arbiter.events == [f"start:{LLM}"], "queued, nothing moved"
+
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    assert r.fake.prompts == [prompt], "the stack ran the converted prompt"
+
+
+async def test_a_saved_workflow_that_cannot_be_converted_is_refused_naming_the_node(rig):
+    r = await rig()
+    r.standin._keep_snapshot(r.stack, {"/object_info": DEFS})
+    wf = saved()
+    wf["nodes"].append(node(30, "Gone", [1], title="Old upscaler"))
+    for path in ("/prompt", "/api/prompt", "/workflow/convert"):
+        resp = await r.front.post(path, json={"prompt": wf} if "prompt" in path else wf)
+        assert resp.status == 400, path
+        body = await resp.json()
+        assert body["error"]["type"] == "invalid_prompt"
+        assert "#30" in body["error"]["message"] and "Old upscaler" in body["error"]["message"]
+        assert body["error"]["extra_info"]["node_id"] == "30"
+        assert body["error"]["extra_info"]["class_type"] == "Gone"
+        assert body["node_errors"]["30"]["class_type"] == "Gone"
+        assert body["node_errors"]["30"]["errors"][0]["type"] == "conversion_failed"
+    assert r.store.all() == []
+    assert r.arbiter.events == [f"start:{LLM}"]
+
+
 # ---- identity on the front -----------------------------------------------------------
 
 
@@ -585,6 +639,7 @@ async def test_the_front_answers_a_uid_it_does_not_list_as_if_it_were_not_there(
             assert resp.status == 404, (uid, route)
             assert await resp.json() == {"error": f"model '{STACK}' not found"}
         assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 404
+        assert (await r.front.post("/workflow/convert", json=basic())).status == 404
         assert (await r.main.get(f"/m/{STACK}/queue")).status == 404
         with pytest.raises(aiohttp.WSServerHandshakeError):
             await r.front.ws_connect("/ws")

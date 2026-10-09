@@ -23,7 +23,10 @@ looking like the server itself:
   prompt id is minted here (or the client's own is kept), answered at once,
   and sent to the stack with the prompt, so the id the client polls is the
   id the stack's history uses. The stack runs only while work is queued:
-  the scheduler stops it after every flip back.
+  the scheduler stops it after every flip back. A saved graph, as the
+  server's editor saves it, is converted to a prompt first (`workflow.py`),
+  from the snapshot's node definitions; `POST /workflow/convert` answers the
+  converted prompt without queueing it.
 
 Every route is served with and without the `/api` prefix, as the server
 itself does. The front checks `allow_uids` on every request, as `/m/` does.
@@ -51,6 +54,7 @@ from aiohttp import web
 
 from .jobs import CANCELLED, DONE, FAILED, PENDING, RUNNING, TERMINAL, Job, JobStore, Workflow
 from .registry import ModelSpec
+from .workflow import Refused, convert, is_saved_workflow
 
 log = logging.getLogger("vramux.standin")
 
@@ -629,6 +633,8 @@ class Front:
         if method == "POST":
             if route == "/prompt":
                 return await self.post_prompt(request)
+            if route == "/workflow/convert":
+                return await self.convert_workflow(request)
             if route == "/queue":
                 return await self.edit_queue(request, rest)
             if route == "/interrupt":
@@ -775,6 +781,11 @@ class Front:
         graph = body.get("prompt")
         if not isinstance(graph, dict) or not graph:
             return _error("no_prompt", "No prompt provided")
+        if is_saved_workflow(graph):
+            converted = self._convert(graph)
+            if isinstance(converted, web.Response):
+                return converted
+            graph = converted
         refused = _refuse_graph(graph, self.standin.snapshot(self.tag))
         if refused is not None:
             return refused
@@ -794,6 +805,54 @@ class Front:
         ])
         self.scheduler.wake()
         return web.json_response({"prompt_id": pid, "number": number, "node_errors": {}})
+
+    def _convert(self, graph: dict):
+        """A saved graph as the prompt the editor would queue, or the answer
+        that says why not. Converted from the last snapshot's node
+        definitions: nothing is asked of the stack."""
+        routes = (self.standin.snapshot(self.tag) or {}).get("routes") or {}
+        defs = routes.get("/object_info")
+        if not isinstance(defs, dict) or not defs:
+            return web.json_response(
+                {"error": "a saved workflow is converted with the server's node definitions, "
+                          "and vramux has none yet: they are kept the first time the server "
+                          "runs. Send an API-format prompt, or retry after it has run.",
+                 "retry_after_s": RETRY_AFTER_S},
+                status=503, headers={"Retry-After": str(RETRY_AFTER_S)})
+        try:
+            return convert(graph, defs)
+        except Refused as exc:
+            message = f"Cannot convert the saved workflow: {exc}"
+            node_errors = {}
+            if exc.node_id is not None:
+                node_errors[exc.node_id] = {
+                    "errors": [{"type": "conversion_failed", "message": exc.reason,
+                                "details": message, "extra_info": {}}],
+                    "dependent_outputs": [], "class_type": exc.node_type}
+            resp = _error("invalid_prompt", message, extra_info={
+                "node_id": exc.node_id, "class_type": exc.node_type, "node_title": exc.title,
+                "reason": exc.reason})
+            body = json.loads(resp.body)
+            body["node_errors"] = node_errors
+            return web.json_response(body, status=400)
+
+    async def convert_workflow(self, request: web.Request) -> web.Response:
+        """`POST /workflow/convert`: the prompt a saved graph converts to, in
+        a body `/prompt` takes as it is. Nothing is queued."""
+        try:
+            body = await request.json()
+        except Exception:
+            return _error("invalid_prompt", "the body is not JSON")
+        graph = body
+        if isinstance(body, dict) and not is_saved_workflow(body):
+            graph = body.get("workflow", body.get("prompt"))
+        if not is_saved_workflow(graph):
+            return _error("invalid_prompt", "the body is not a saved workflow (top-level nodes "
+                                            "and links), bare or under \"workflow\"")
+        converted = self._convert(graph)
+        if isinstance(converted, web.Response):
+            return converted
+        return web.json_response({"prompt": converted})
 
     def _cancel(self, pid: str) -> bool:
         found = self.store.find_prompt(self.tag, pid)
