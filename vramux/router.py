@@ -35,6 +35,7 @@ from .lease import (
     NotGrantable,
     UnknownLease,
 )
+from .peers import PeerUids
 from .registry import ModelRegistry
 from .residency import BackendLoading, ClientGone, ResidencyArbiter
 from .scheduler import Scheduler
@@ -182,11 +183,15 @@ class Router:
         arbiter: ResidencyArbiter,
         broker: Optional[Broker] = None,
         scheduler: Optional[Scheduler] = None,
+        identity: Optional[PeerUids] = None,
     ) -> None:
         self.registry = registry
         self.arbiter = arbiter
         self.broker = broker
         self.scheduler = scheduler
+        # Who is calling, for entries with `allow_uids`. Read only when a
+        # route names such an entry, or lists entries while one exists.
+        self.identity = identity or PeerUids()
         self._client_session: Optional[aiohttp.ClientSession] = None
         self.feed = StateFeed(self.state_payload)
 
@@ -216,21 +221,94 @@ class Router:
             await self.broker.close()
         await self.arbiter.stop()
 
+    # ---- who may see what ------------------------------------------------------
+
+    def allowed(self, request, spec) -> bool:
+        """Whether this request's caller may reach `spec`.
+
+        An entry without `allow_uids` is everybody's. One with it answers the
+        uids it lists and nobody else: a caller whose uid cannot be found is
+        refused, and root is not implicitly allowed.
+        """
+        if spec is None or not spec.allow_uids:
+            return True
+        uid = self.identity.uid_of(request) if request is not None else None
+        ok = uid is not None and uid in spec.allow_uids
+        if not ok:
+            log.info("refused a caller (uid %s) on %s", uid, spec.tag)
+        return ok
+
+    def visible(self, request):
+        """A predicate on tags: what this caller may see in a listing."""
+        if not any(s.allow_uids for s in self.registry.all()):
+            return lambda _tag: True
+        uid = self.identity.uid_of(request) if request is not None else None
+
+        def ok(tag) -> bool:
+            spec = self.registry.get(tag) if tag else None
+            return (spec is None or not spec.allow_uids
+                    or (uid is not None and uid in spec.allow_uids))
+
+        return ok
+
+    @staticmethod
+    def refused(spec) -> web.Response:
+        """403, naming only what the caller itself asked for."""
+        return web.json_response(
+            {"error": f"{spec.tag} is not available to this caller"}, status=403,
+        )
+
+    def _visible_state(self, payload: Optional[dict], visible) -> Optional[dict]:
+        """`/gpu/state` with every row a caller may not see taken out.
+
+        The card is shared, so its memory figures stay whole; what goes is
+        which entry holds what. A process a hidden entry owns stays on the
+        list — its memory is real — with its owner reading "private".
+        """
+        if payload is None or "residents" not in payload:
+            return payload
+        out = dict(payload)
+        out["residents"] = [t for t in payload["residents"] if visible(t)]
+        out["resident_detail"] = [
+            r for r in payload.get("resident_detail") or [] if visible(r.get("tag"))
+        ]
+        loading = payload.get("loading")
+        if loading is not None:
+            if not visible(loading.get("tag")):
+                out["loading"] = None
+            elif loading.get("behind") and self.arbiter.render_hold and not visible(
+                    self.arbiter.render_hold):
+                out["loading"] = {**loading, "behind": "render jobs"}
+        out["costs"] = {
+            k: v for k, v in (payload.get("costs") or {}).items()
+            if not isinstance(v, dict) or visible(v.get("tag"))
+        }
+        out["processes"] = [
+            p if p.get("owner") is None or visible(p["owner"]) else {**p, "owner": "private"}
+            for p in payload.get("processes") or []
+        ]
+        out["unlocated_owners"] = [o for o in payload.get("unlocated_owners") or [] if visible(o)]
+        if self.scheduler is not None:
+            out["scheduler"] = self.scheduler.state(visible)
+        return out
+
     # ---- ollama API surface ---------------------------------------------------
 
     async def health(self, _request: web.Request) -> web.Response:
         return web.Response(text="Ollama is running")
 
-    async def list_tags(self, _request: web.Request) -> web.Response:
-        models = [spec.to_ollama_tag_entry() for spec in self.registry.all()]
+    async def list_tags(self, request: web.Request) -> web.Response:
+        visible = self.visible(request)
+        models = [spec.to_ollama_tag_entry() for spec in self.registry.all() if visible(spec.tag)]
         return web.json_response({"models": models})
 
-    async def models(self, _request: web.Request) -> web.Response:
+    async def models(self, request: web.Request) -> web.Response:
         """OpenAI-compatible `/v1/models` — lets a client verify the endpoint and
         enumerate available models. ollama exposes this too."""
+        visible = self.visible(request)
         data = [
             {"id": spec.tag, "object": "model", "created": 0, "owned_by": "vramux"}
-            for spec in self.registry.all()
+            for spec in self.registry.all() if visible(spec.tag)
         ]
         # Synthetic "auto" id: resolves to whatever model is currently loaded.
         # Lets side-task callers (auxiliary agent tasks) target the live model
@@ -244,6 +322,8 @@ class Router:
         spec = self._resolve_spec(name)
         if not spec:
             return web.json_response({"error": f"model '{name}' not found"}, status=404)
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         return web.json_response({
             "modelfile": f"FROM {spec.gguf_path or spec.weights_dir or spec.tag}\n",
             "parameters": f"num_ctx {spec.ctx_size}\n",
@@ -255,7 +335,7 @@ class Router:
     async def version(self, _request: web.Request) -> web.Response:
         return web.json_response({"version": "vramux-1"})
 
-    async def ps(self, _request: web.Request) -> web.Response:
+    async def ps(self, request: web.Request) -> web.Response:
         """Mimic ollama's `/api/ps` — every model currently loaded.
 
         A list because admission is no longer one: reporting only the hottest
@@ -263,14 +343,17 @@ class Router:
         much on it.
         """
         models = []
+        visible = self.visible(request)
         for spec in self.arbiter.current_specs:
+            if not visible(spec.tag):
+                continue
             entry = spec.to_ollama_tag_entry()
             entry["size_vram"] = entry["size"]
             entry["expires_at"] = "0001-01-01T00:00:00Z"
             models.append(entry)
         return web.json_response({"models": models})
 
-    async def gpu_state(self, _request: web.Request) -> web.Response:
+    async def gpu_state(self, request: web.Request) -> web.Response:
         """What is on the card right now, with ownership resolved.
 
         Read-only, and it is the only place ownership can be resolved: the
@@ -279,7 +362,7 @@ class Router:
         """
         if self.arbiter.observer is None:
             return web.json_response({"error": "observation disabled"}, status=503)
-        payload = await self.state_payload()
+        payload = self._visible_state(await self.state_payload(), self.visible(request))
         if payload is None:
             return web.json_response({"error": "no GPU visible"}, status=503)
         return web.json_response(payload)
@@ -307,11 +390,12 @@ class Router:
             },
         )
         await resp.prepare(request)
+        visible = self.visible(request)
         queue = self.feed.subscribe()
         try:
             # The first frame is the current state, not the next *change*: a
             # console that attaches to an idle card must draw something.
-            first = await self.state_payload()
+            first = self._visible_state(await self.state_payload(), visible)
             await _sse_write(resp, first if first is not None else {"error": "no GPU visible"})
             last_write = time.monotonic()
             while True:
@@ -326,7 +410,7 @@ class Router:
                         await resp.write(b": keepalive\n\n")
                         last_write = time.monotonic()
                     continue
-                await _sse_write(resp, payload)
+                await _sse_write(resp, self._visible_state(payload, visible))
                 last_write = time.monotonic()
         except (ConnectionResetError, asyncio.CancelledError):
             # A console quitting is the normal end of this handler, not a fault.
@@ -476,6 +560,8 @@ class Router:
         spec = self.registry.get(model)
         if spec is None:
             return web.json_response({"error": f"model '{model}' not found"}, status=400)
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         if not spec.jobs:
             return web.json_response(
                 {"error": f"{spec.tag} does not take jobs (no `jobs:` in its config)"},
@@ -502,11 +588,12 @@ class Router:
             status=202,
         )
 
-    async def job_list(self, _request: web.Request) -> web.Response:
+    async def job_list(self, request: web.Request) -> web.Response:
         if (refusal := self._jobs_disabled()) is not None:
             return refusal
+        visible = self.visible(request)
         return web.json_response(
-            {"jobs": [self._job_body(j) for j in self.scheduler.store.all()]}
+            {"jobs": [self._job_body(j) for j in self.scheduler.store.all() if visible(j.model)]}
         )
 
     async def job_get(self, request: web.Request) -> web.Response:
@@ -516,6 +603,8 @@ class Router:
         job = store.get(request.match_info["job_id"])
         if job is None:
             return web.json_response({"error": "no such job"}, status=404)
+        if not self.allowed(request, self.registry.get(job.model)):
+            return self.refused(self.registry.get(job.model))
         if request.query.get("wait") not in (None, "", "0", "false"):
             try:
                 timeout = float(request.query.get("timeout", JOB_WAIT_DEFAULT))
@@ -543,6 +632,8 @@ class Router:
         job = self.scheduler.store.get(request.match_info["job_id"])
         if job is None:
             return web.json_response({"error": "no such job"}, status=404)
+        if not self.allowed(request, self.registry.get(job.model)):
+            return self.refused(self.registry.get(job.model))
         self.scheduler.store.cancel(job)
         self.scheduler.wake()
         return web.json_response(self._job_body(job))
@@ -569,6 +660,8 @@ class Router:
             return web.json_response(
                 {"error": f"model '{model}' is not a model that takes jobs"}, status=400,
             )
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         jobs, minutes = body.get("jobs"), body.get("minutes")
         try:
             if (jobs is None) == (minutes is None):
@@ -585,9 +678,14 @@ class Router:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(self.scheduler.open_window(spec, jobs, minutes))
 
-    async def window_close(self, _request: web.Request) -> web.Response:
+    async def window_close(self, request: web.Request) -> web.Response:
         if (refusal := self._jobs_disabled()) is not None:
             return refusal
+        window = self.scheduler.window
+        if window is not None:
+            spec = self.registry.get(window["model"])
+            if not self.allowed(request, spec):
+                return self.refused(spec)
         return web.json_response({"closed": self.scheduler.close_window()})
 
     # ---- leases ---------------------------------------------------------------
@@ -681,6 +779,9 @@ class Router:
         tag = body.get("tag") or ""
         if not tag:
             return web.json_response({"error": "tag is required"}, status=400)
+        spec = self.registry.get(tag)
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         evicted = await self.arbiter.evict(tag)
         if not evicted:
             return web.json_response({"error": f"{tag} is not resident"}, status=404)
@@ -716,6 +817,8 @@ class Router:
         spec = self._resolve_spec(model)
         if not spec:
             return web.json_response({"error": f"model '{model}' not found"}, status=404)
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         if _is_unload_request(body):
             return await self._handle_unload(model, spec)
         if _is_load_request(body):
@@ -756,6 +859,8 @@ class Router:
         spec = self._resolve_spec(model)
         if not spec:
             return web.json_response({"error": f"model '{model}' not found"}, status=404)
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         if _is_unload_request(body):
             return await self._handle_unload(model, spec)
         if _is_load_request(body):
@@ -791,6 +896,8 @@ class Router:
         spec = self._resolve_spec(model)
         if not spec:
             return web.json_response({"error": f"model '{model}' not found"}, status=404)
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         try:
             await self.arbiter.acquire(spec, gone=_gone(request))
         except BackendLoading as exc:
@@ -863,6 +970,8 @@ class Router:
         spec = self._resolve_spec(model)
         if not spec:
             return web.json_response({"error": f"model '{model}' not found"}, status=404)
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         try:
             await self.arbiter.acquire(spec, gone=_gone(request))
         except BackendLoading as exc:
@@ -910,11 +1019,13 @@ class Router:
         spec = self.registry.get(tag)
         if not spec:
             return web.json_response({"error": f"model '{tag}' not found"}, status=404)
-        if spec.private:
+        if spec.private and not spec.allow_uids:
             return web.json_response(
                 {"error": f"{tag} is private: reach it on its own port, not through vramux"},
                 status=403,
             )
+        if not self.allowed(request, spec):
+            return self.refused(spec)
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return web.json_response(
                 {"error": "websockets are not proxied; use the backend's own port"},
@@ -1104,9 +1215,10 @@ def make_app(
     arbiter: ResidencyArbiter,
     broker: Optional[Broker] = None,
     scheduler: Optional[Scheduler] = None,
+    identity: Optional[PeerUids] = None,
 ) -> web.Application:
     app = web.Application(client_max_size=64 * 1024 * 1024)
-    r = Router(registry, arbiter, broker, scheduler)
+    r = Router(registry, arbiter, broker, scheduler, identity)
     # Reachable from the app so a test can look at the state feed's watchers
     # without going through a socket to ask.
     app[ROUTER] = r

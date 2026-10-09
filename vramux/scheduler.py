@@ -742,18 +742,26 @@ class Scheduler:
 
     # ---- what the console draws -----------------------------------------------
 
-    def state(self) -> Dict[str, Any]:
-        open_jobs = self.store.open_jobs()
+    def state(self, visible=None) -> Dict[str, Any]:
+        """`visible`, a predicate on tags, leaves out what a caller may not
+        see. The mode stays: a chat request parks behind any render, and a
+        caller is owed the reason it waits, if not whose render it is."""
+        def shown(tag) -> bool:
+            return visible is None or visible(tag)
+
+        open_jobs = [j for j in self.store.open_jobs() if shown(j.model)]
         oldest = min((j.created for j in open_jobs), default=None)
-        specs = self._job_specs()
-        spec = self.job_spec(self.render_model) if self.render_model else (
+        specs = [s for s in self._job_specs() if shown(s.tag)]
+        render_model = self.render_model if shown(self.render_model) else None
+        spec = self.job_spec(render_model) if render_model else (
             specs[0] if specs else None)
         rows = self.store.handovers
+        window = self.window_view()
         return {
             "mode": self.mode,
-            "model": self.render_model,
+            "model": render_model,
             "pending_jobs": len(open_jobs),
-            "pending_workflows": self._pending_workflows(),
+            "pending_workflows": sum(len(j.open_workflows()) for j in open_jobs),
             "oldest_age_s": round(time.time() - oldest) if oldest is not None else None,
             "bounds": {
                 "model": spec.tag if spec else None,
@@ -762,7 +770,7 @@ class Scheduler:
                 "llm_latency_bound_s": spec.llm_latency_bound if spec else None,
             },
             "parked": len(self.arbiter.parked),
-            "window": self.window_view(),
+            "window": window if window is None or shown(window["model"]) else None,
             "handover": {
                 "to_render": _median_row([r for r in rows if r.get("dir") == "to_render"]),
                 "to_llm": _median_row([r for r in rows if r.get("dir") == "to_llm"]),

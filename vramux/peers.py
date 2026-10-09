@@ -99,7 +99,7 @@ class PeerUids:
         """The calling user's uid, or None. Cached on the request."""
         try:
             return request["vramux_uid"]
-        except KeyError:
+        except (KeyError, TypeError):
             pass
         uid = None
         transport = getattr(request, "transport", None)
