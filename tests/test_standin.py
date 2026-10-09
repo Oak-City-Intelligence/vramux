@@ -600,3 +600,43 @@ async def test_a_slow_upload_replay_is_bounded(rig, monkeypatch):
     assert [m["filename"] for _p, m in r.standin.held_uploads(STACK)] == ["in.png"], \
         "still held for the next flip"
     r.fake.upload_gate.set()
+
+
+async def test_held_uploads_expire_and_are_capped(rig, monkeypatch, tmp_path):
+    monkeypatch.setattr(standin_mod, "UPLOAD_CAP_BYTES", 10)
+    r = await rig()
+
+    def form(data):
+        f = aiohttp.FormData()
+        f.add_field("image", data, filename="in.png", content_type="image/png")
+        return f
+
+    assert (await r.front.post("/upload/image", data=form(b"12345678"))).status == 200
+    assert (await r.front.post("/upload/image", data=form(b"12345678"))).status == 413
+    [(held, _meta)] = r.standin.held_uploads(STACK)
+    # A day later, nothing has run: it goes, at boot or at the next upload.
+    old = held.with_name(str(int(held.name) - int(standin_mod.UPLOAD_TTL_S * 1e9) - 1))
+    held.rename(old)
+    StandIn(tmp_path / "standin", r.store)
+    assert r.standin.held_uploads(STACK) == []
+    assert (await r.front.post("/upload/image", data=form(b"12345678"))).status == 200
+
+
+async def test_forgetting_a_job_removes_its_copies_off_the_event_loop(rig, monkeypatch):
+    import threading
+
+    r = await rig()
+    seen = []
+    real = standin_mod.shutil.rmtree
+
+    def rmtree(path, *a, **kw):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return real(path, *a, **kw)
+
+    monkeypatch.setattr(standin_mod.shutil, "rmtree", rmtree)
+    job = r.store.submit(STACK, [GRAPH])
+    copy = r.standin.root / "stack_1" / "outputs" / job.id
+    copy.mkdir(parents=True)
+    r.standin.forget_job(job)
+    await until(lambda: seen)
+    assert seen == [False] and not copy.exists()

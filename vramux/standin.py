@@ -78,6 +78,12 @@ UPLOAD_BOUND = 30.0
 # never ahead of it.
 SNAPSHOT_GRACE = 5.0
 
+# Held uploads: how long one waits for a flip that never comes, and the most
+# held at once across every fronted entry. Past the cap an upload is refused
+# (413) rather than fill the state directory.
+UPLOAD_TTL_S = 24 * 3600.0
+UPLOAD_CAP_BYTES = 1 << 30
+
 # Tries per output copy, and the wait between them.
 _COPY_ATTEMPTS = 3
 _COPY_RETRY_S = 2.0
@@ -152,6 +158,7 @@ class StandIn:
         self._snapshots: Dict[str, Optional[dict]] = {}
         self._session: Optional[aiohttp.ClientSession] = None
         self._snapshotting: Dict[str, asyncio.Task] = {}
+        self._background: set = set()
         store.on_drop.append(self.forget_job)
         self._sweep()
 
@@ -284,13 +291,24 @@ class StandIn:
             raise
 
     def forget_job(self, job: Job) -> None:
-        shutil.rmtree(self.root / _safe(job.model) / "outputs" / _safe(job.id), ignore_errors=True)
+        """Drop a forgotten job's copies, off the event loop when there is one:
+        a job's outputs can be a lot of files."""
+        path = self.root / _safe(job.model) / "outputs" / _safe(job.id)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            shutil.rmtree(path, ignore_errors=True)
+            return
+        task = loop.create_task(asyncio.to_thread(shutil.rmtree, path, True))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     def _sweep(self) -> None:
         """Copies whose job the store no longer has (forgotten while vramux
         was down) are dropped at startup."""
         if not self.root.is_dir():
             return
+        self._expire_uploads()
         if not self.store.loaded:
             # The job file was set aside: its jobs are unknown, not gone.
             log.warning("job file was not loaded; keeping every output copy")
@@ -358,8 +376,33 @@ class StandIn:
 
     # ---- uploads --------------------------------------------------------------
 
+    def _expire_uploads(self) -> int:
+        """Drop uploads held past `UPLOAD_TTL_S`. Returns the bytes still held."""
+        now = time.time_ns()
+        total = 0
+        for held in self.root.glob("*/uploads/*"):
+            try:
+                age = (now - int(held.name)) / 1e9
+            except ValueError:
+                age = UPLOAD_TTL_S + 1
+            if age > UPLOAD_TTL_S:
+                log.info("dropping held upload %s: no flip came for it in %.0fh",
+                         held.name, UPLOAD_TTL_S / 3600)
+                shutil.rmtree(held, ignore_errors=True)
+                continue
+            try:
+                total += (held / "data").stat().st_size
+            except OSError:
+                pass
+        return total
+
     def hold_upload(self, tag: str, kind: str, filename: str, content_type: str,
-                    data: bytes, fields: Dict[str, str]) -> None:
+                    data: bytes, fields: Dict[str, str]) -> bool:
+        """Keep an upload for the next flip. False if the cap is reached."""
+        if self.root.is_dir() and self._expire_uploads() + len(data) > UPLOAD_CAP_BYTES:
+            log.warning("%s: refusing upload %s: %d bytes are already held", tag, filename,
+                        UPLOAD_CAP_BYTES)
+            return False
         seq = f"{time.time_ns()}"
         held = self._dir(tag, "uploads", seq)
         _write_private(held / "data", data)
@@ -367,6 +410,7 @@ class StandIn:
             "kind": kind, "filename": filename, "content_type": content_type, "fields": fields,
         }).encode())
         log.info("%s: holding upload %s until the stack next runs", tag, filename)
+        return True
 
     def held_uploads(self, tag: str) -> List[Tuple[Path, dict]]:
         root = self.root / _safe(tag) / "uploads"
@@ -758,7 +802,9 @@ class Front:
                 return web.Response(status=status, body=body, headers={"Content-Type": rtype})
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 pass  # stopped under us: hold it like any other
-        self.standin.hold_upload(self.tag, kind, filename, ctype, data, fields)
+        if not self.standin.hold_upload(self.tag, kind, filename, ctype, data, fields):
+            return web.json_response(
+                {"error": "too many uploads are waiting for the stack to run"}, status=413)
         return web.json_response({
             "name": filename, "subfolder": subfolder, "type": fields.get("type", "input"),
         })
