@@ -17,7 +17,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from vramux import residency, scheduler as sched_mod, standin as standin_mod
+from vramux import jobs as jobs_mod, residency, scheduler as sched_mod, standin as standin_mod
 from vramux.jobs import CANCELLED, DONE, JobStore
 from vramux.peers import PeerUids
 from vramux.router import ROUTER, make_app
@@ -330,10 +330,17 @@ async def test_outputs_are_served_after_the_stack_stops(rig, monkeypatch, tmp_pa
     for path in [tmp_path / "standin", *(tmp_path / "standin").rglob("*")]:
         if path.is_dir():
             assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
-    # The copy goes with the job.
-    job = r.store.all()[0]
-    r.standin.forget_job(job)
+    # The copy goes with the job: unservable the moment the store forgets it,
+    # before (and whether or not) the removal on disk has run.
+    removals = []
+    monkeypatch.setattr(standin_mod.shutil, "rmtree", lambda path, *a, **kw: removals.append(path))
+    [job] = r.store.all()
+    monkeypatch.setattr(jobs_mod, "FINISHED_KEEP_S", -1.0)
+    r.store.changed()
+    assert r.store.get(job.id) is None
     assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 404
+    await until(lambda: removals)
+    assert removals[0].name == job.id
 
 
 async def test_an_output_that_cannot_be_copied_is_retried_then_not_claimed(rig, monkeypatch):

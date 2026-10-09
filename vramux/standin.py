@@ -464,8 +464,18 @@ class StandIn:
         root = self.root / _safe(tag) / "outputs"
         if not root.is_dir():
             return None
+        def age(path: Path) -> float:
+            try:
+                return path.stat().st_mtime
+            except OSError:  # removed while we looked
+                return 0.0
+
         found = None
-        for job_dir in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime):
+        for job_dir in sorted(root.iterdir(), key=age):
+            # A forgotten job's copies are gone the moment the store forgets
+            # it, whenever the removal on disk lands.
+            if self.store.get(job_dir.name) is None:
+                continue
             for row in self._read_index(job_dir):
                 if (row["filename"], row["subfolder"], row["type"]) == (filename, subfolder, kind):
                     found = (job_dir / row["file"], row["content_type"])
