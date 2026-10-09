@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import pwd
 from pathlib import Path
 from typing import Callable, Iterator, Optional, Tuple
 
@@ -115,3 +116,14 @@ class PeerUids:
         except TypeError:
             pass
         return uid
+
+
+def describe(uid: Optional[int]) -> str:
+    """"uid 1003 (its user name)", "uid 1003" with no such user, or "uid unknown":
+    who a log line or the console says sent something."""
+    if uid is None:
+        return "uid unknown"
+    try:
+        return f"uid {uid} ({pwd.getpwuid(uid).pw_name})"
+    except (KeyError, OverflowError, TypeError):
+        return f"uid {uid}"

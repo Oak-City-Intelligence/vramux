@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import pwd
 import socket
 import stat
 
@@ -857,3 +859,28 @@ async def test_a_server_that_ignores_the_prompt_id_is_mapped_and_logged(rig, mon
     entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
     assert entry["status"]["status_str"] == "success"
     assert (await r.front.get("/view?filename=p0.png&type=output")).status == 200
+
+
+# ---- who submits ------------------------------------------------------------------------
+
+
+async def test_every_prompt_and_conversion_logs_who_sent_it_and_the_job_keeps_the_uid(rig, caplog):
+    r = await rig()
+    caplog.set_level(logging.INFO, logger="vramux.standin")
+    me = os.getuid()
+    r.caller.uid = me
+    sent = await (await r.front.post("/api/prompt", json={"prompt": GRAPH})).json()
+    job = r.store.all()[0]
+    assert job.uid == me
+    name = pwd.getpwuid(me).pw_name
+    assert f"{STACK}: prompt {sent['prompt_id']} (job {job.id}) from uid {me} ({name})" \
+        in caplog.text
+    assert "SaveImage" not in caplog.text, "what the prompt holds is not logged"
+
+    r.caller.uid = 4242424
+    assert (await r.front.post("/prompt", json={"client_id": "a"})).status == 400
+    assert f"{STACK}: prompt refused (HTTP 400) from uid 4242424" in caplog.text
+
+    r.caller.uid = None
+    await r.front.post("/workflow/convert", json=saved())
+    assert f"{STACK}: workflow convert (HTTP 503, nothing queued) from uid unknown" in caplog.text

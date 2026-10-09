@@ -35,7 +35,7 @@ from .lease import (
     NotGrantable,
     UnknownLease,
 )
-from .peers import PeerUids
+from .peers import PeerUids, describe
 from .registry import ModelRegistry
 from .residency import BackendLoading, ClientGone, ResidencyArbiter
 from .scheduler import Scheduler
@@ -635,7 +635,10 @@ class Router:
                               f"(an API-format prompt)"},
                     status=400,
                 )
-        job = self.scheduler.store.submit(spec.tag, workflows)
+        uid = self.identity.uid_of(request)
+        job = self.scheduler.store.submit(spec.tag, workflows, uid=uid)
+        log.info("%s: job %s (%d workflow(s)) from %s",
+                 spec.tag, job.id, len(workflows), describe(uid))
         self.scheduler.wake()
         return web.json_response(
             {"id": job.id, "state": job.state, "position": self.scheduler.store.position(job)},

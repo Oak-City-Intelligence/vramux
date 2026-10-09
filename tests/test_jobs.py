@@ -202,3 +202,15 @@ def test_the_job_file_is_private_to_its_owner(tmp_path):
     assert store.loaded
     store.submit("img:1", [{"a": {}}])
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_a_job_keeps_the_uid_that_submitted_it_across_a_restart(tmp_path):
+    path = tmp_path / "jobs.json"
+    store = JobStore(path)
+    job = store.submit("img:1", [{"a": {}}], uid=4242)
+    nobody = store.submit("img:1", [{"b": {}}])
+    store.changed()
+    again = JobStore(path)
+    assert again.get(job.id).uid == 4242
+    assert again.get(nobody.id).uid is None
+    assert again.get(job.id).to_json()["uid"] == 4242

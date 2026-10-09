@@ -9,11 +9,13 @@ nobody can find.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from vramux.console import render
 from vramux.jobs import JobStore
 from vramux.peers import PeerUids
 from vramux.registry import KIND_DOCKER
@@ -235,3 +237,20 @@ async def test_a_lease_naming_a_private_entry_is_listed_only_for_its_users():
             assert {l["owner"] for l in listed} == owners, uid
             state = await (await client.get("/gpu/state")).json()
             assert {l["owner"] for l in state["leases"]} == owners, uid
+
+
+async def test_a_job_submit_logs_who_sent_it_and_the_console_names_them(rig, caplog):
+    client, caller, arbiter, sch, _ = rig
+    caller.uid = TENANT
+    caplog.set_level(logging.INFO, logger="vramux.router")
+    resp = await client.post("/gpu/jobs", json={"model": MINE, "workflow": {"1": {}}})
+    job = sch.store.get((await resp.json())["id"])
+    assert job.uid == TENANT
+    assert f"{MINE}: job {job.id} (1 workflow(s)) from uid {TENANT}" in caplog.text
+
+    sch.store.mark_running(job, job.workflows[0])
+    state = await (await client.get("/gpu/state")).json()
+    assert state["scheduler"]["running"]["job"] == job.id
+    assert state["scheduler"]["running"]["uid"] == TENANT
+    drawn = "\n".join(line.text for line in render(state, width=120))
+    assert f"running job {job.id[:8]} on {MINE} for uid {TENANT}" in drawn

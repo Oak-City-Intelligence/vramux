@@ -41,7 +41,7 @@ from urllib.parse import urlencode
 import aiohttp
 
 from .backends import http_queue_depth
-from .jobs import MAX_ATTEMPTS, RUNNING, Job, JobStore, Workflow
+from .jobs import MAX_ATTEMPTS, RUNNING, Job, JobStore, Workflow, _iso
 from .registry import ModelRegistry, ModelSpec
 from .residency import ResidencyArbiter
 
@@ -892,6 +892,8 @@ class Scheduler:
             specs[0] if specs else None)
         rows = self.store.handovers
         window = self.window_view()
+        running = next((j for j in open_jobs if j.started is not None
+                        and any(w.state == RUNNING for w in j.workflows)), None)
         return {
             "mode": self.mode,
             "model": render_model,
@@ -906,6 +908,9 @@ class Scheduler:
             },
             "parked": len(self.arbiter.parked),
             "window": window if window is None or shown(window["model"]) else None,
+            # The job on the card now, and whose it is.
+            "running": {"job": running.id, "model": running.model, "uid": running.uid,
+                        "started": _iso(running.started)} if running else None,
             "handover": {
                 "to_render": _median_row([r for r in rows if r.get("dir") == "to_render"]),
                 "to_llm": _median_row([r for r in rows if r.get("dir") == "to_llm"]),

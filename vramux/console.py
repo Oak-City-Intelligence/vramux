@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import List, Optional
 
+from .peers import describe
+
 # How long a dropped stream waits before reconnecting. Short enough that
 # restarting the service looks like a blink, long enough that a router that is
 # down does not become a reconnect loop hammering a dead socket.
@@ -292,7 +294,7 @@ def render(state: Optional[dict], width: int = 80, height: int = 24,
                 f" loading {loading.get('tag', '?')} — {loading.get('elapsed_s', 0)}s{of}",
                 width), "warn"))
 
-    lines.extend(_scheduler_lines(state.get("scheduler"), width))
+    lines.extend(_scheduler_lines(state.get("scheduler"), width, now))
 
     # ---- residents
     lines.append(Line(""))
@@ -383,7 +385,8 @@ def _seconds(value) -> str:
     return f"{value:g}s" if isinstance(value, (int, float)) else str(value)
 
 
-def _scheduler_lines(sched: Optional[dict], width: int) -> List[Line]:
+def _scheduler_lines(sched: Optional[dict], width: int,
+                     now: Optional[float] = None) -> List[Line]:
     """Which tenant holds the card, what waits for the other, and the price
     of a flip. Nothing at all on a router with no model that takes jobs."""
     if not sched or not (sched.get("bounds") or {}).get("model"):
@@ -422,6 +425,12 @@ def _scheduler_lines(sched: Optional[dict], width: int) -> List[Line]:
                 if window.get("jobs") is not None
                 else f"until {_seconds((window.get('minutes') or 0) * 60)} idle")
         lines.append(Line(_clip(f"   window open: {held}", width), "warn"))
+    running = sched.get("running")
+    if running:
+        lines.append(Line(_clip(
+            f"   running job {running.get('job', '?')[:8]} on {running.get('model', '?')}"
+            f" for {describe(running.get('uid'))}, {_ago(running.get('started'), now)}",
+            width)))
     return lines
 
 

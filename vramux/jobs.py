@@ -132,6 +132,7 @@ def _job_from(row) -> "Job":
         started=_number(row.get("started_wall"), "started_wall", optional=True),
         finished=_number(row.get("finished_wall"), "finished_wall", optional=True),
         cancelled=_typed(row.get("cancelled", False), bool, "cancelled"),
+        uid=_typed(row.get("uid"), int, "uid", optional=True),
         workflows=[_workflow_from(w) for w in _typed(row.get("workflows"), list, "workflows")],
     )
 
@@ -195,6 +196,9 @@ class Job:
     started: Optional[float] = None
     finished: Optional[float] = None
     cancelled: bool = False
+    # The submitting user's uid, as the kernel reported the caller's socket;
+    # None when it could not be found.
+    uid: Optional[int] = None
 
     @property
     def state(self) -> str:
@@ -220,7 +224,7 @@ class Job:
         return {
             "id": self.id, "model": self.model, "state": self.state,
             "created": _iso(self.created), "started": _iso(self.started),
-            "finished": _iso(self.finished),
+            "finished": _iso(self.finished), "uid": self.uid,
             "workflows": [w.to_json(with_prompt) for w in self.workflows],
         }
 
@@ -326,9 +330,10 @@ class JobStore:
     # ---- changing -------------------------------------------------------------
 
     def submit(self, model: str, prompts: List[Dict[str, Any]],
-               fronts: Optional[List[Dict[str, Any]]] = None) -> Job:
+               fronts: Optional[List[Dict[str, Any]]] = None,
+               uid: Optional[int] = None) -> Job:
         job = Job(
-            id=uuid.uuid4().hex, model=model, created=time.time(),
+            id=uuid.uuid4().hex, model=model, created=time.time(), uid=uid,
             workflows=[
                 Workflow(index=i, prompt=p, front=fronts[i] if fronts else None)
                 for i, p in enumerate(prompts)
@@ -445,6 +450,7 @@ class JobStore:
                 "id": job.id, "model": job.model,
                 "created_wall": job.created, "started_wall": job.started,
                 "finished_wall": job.finished, "cancelled": job.cancelled,
+                "uid": job.uid,
                 "workflows": [_stored(w) for w in job.workflows],
             })
         return json.dumps({"jobs": rows, "handovers": self.handovers})

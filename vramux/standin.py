@@ -55,6 +55,7 @@ import aiohttp
 from aiohttp import web
 
 from .jobs import CANCELLED, DONE, FAILED, PENDING, RUNNING, TERMINAL, Job, JobStore, Workflow
+from .peers import describe
 from .registry import ModelSpec
 from .validate import validate
 from .workflow import Refused, convert, is_saved_workflow
@@ -635,9 +636,13 @@ class Front:
             return await self.websocket(request)
         if method == "POST":
             if route == "/prompt":
-                return await self.post_prompt(request)
+                resp = await self.post_prompt(request)
+                self._log_sender(request, resp, queued=True)
+                return resp
             if route == "/workflow/convert":
-                return await self.convert_workflow(request)
+                resp = await self.convert_workflow(request)
+                self._log_sender(request, resp, queued=False)
+                return resp
             if route == "/queue":
                 return await self.edit_queue(request, rest)
             if route == "/interrupt":
@@ -774,6 +779,23 @@ class Front:
 
     # ---- changing the queue ---------------------------------------------------
 
+    def _log_sender(self, request: web.Request, resp: web.Response, queued: bool) -> None:
+        """One line naming who sent a prompt or a conversion, and what came
+        of it. Ids only: what the prompt holds is the caller's business."""
+        who = describe(self.router.identity.uid_of(request))
+        if not queued:
+            log.info("%s: workflow convert (HTTP %d, nothing queued) from %s",
+                     self.tag, resp.status, who)
+            return
+        found = None
+        if resp.status == 200:
+            pid = json.loads(resp.body).get("prompt_id")
+            found = self.store.find_prompt(self.tag, pid)
+        if found is None:
+            log.info("%s: prompt refused (HTTP %d) from %s", self.tag, resp.status, who)
+            return
+        log.info("%s: prompt %s (job %s) from %s", self.tag, pid, found[0].id, who)
+
     async def post_prompt(self, request: web.Request) -> web.Response:
         try:
             body = await request.json()
@@ -812,7 +834,7 @@ class Front:
                 if k not in ("prompt", "prompt_id", "number", "front", "validate")}
         self.store.submit(self.tag, [graph], fronts=[
             {"prompt_id": pid, "number": number, "body": kept},
-        ])
+        ], uid=self.router.identity.uid_of(request))
         self.scheduler.wake()
         return web.json_response({"prompt_id": pid, "number": number,
                                   "node_errors": node_errors})
