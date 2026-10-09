@@ -36,28 +36,28 @@ Forbidden, by name:
 - No allocating first and hoping. If the tool cannot be wrapped, it is not
   ready to run on this machine.
 
-### 1a. A stack vramux runs for you needs no lease
+### 1a. The image stack: use its front address, nothing else
 
-Some GPU consumers are registered in vramux's `models.yml` as residents in
-their own right — the image stack is `imagestack:1` here. For those there is
-no lease and no wrapper: talk to vramux and it does the rest.
+The image stack (`imagestack:1` here) is not leased and not loaded by you.
+vramux stands in for it at a front address, for example
+`http://127.0.0.1:8188`, and that is the only address you use. Full rules
+and a working example: [docs/agents-render.md](../../../docs/agents-render.md)
+in the vramux repository.
+In short:
 
-```bash
-# bring it up (evicts whatever is in the way, waits until it is healthy)
-curl -s http://127.0.0.1:11434/api/generate -d '{"model":"imagestack:1"}'
-# submit a workflow through vramux — same admission, forwarded verbatim
-curl -s http://127.0.0.1:11434/m/imagestack:1/prompt -d @workflow.api.json
-curl -s http://127.0.0.1:11434/m/imagestack:1/history/<prompt_id>
-# hand the card back when you are done with images
-curl -s http://127.0.0.1:11434/gpu/evict -d '{"tag":"imagestack:1"}'
-```
-
-The stack is `exclusive`: loading it takes the whole card, so your own model
-is evicted while it is up, and your next chat request evicts the stack back
-(the container stops; nothing in flight through `/m/` is cut, it drains
-first). Expect the same latency shape as §3, in both directions. Do not
-`docker` anything yourself, and do not lease around a resident — that is two
-brokers for one card.
+- Use the workflow server's ordinary API there: `POST /prompt`, poll
+  `GET /history/{prompt_id}`, fetch with `GET /view`, inputs with
+  `POST /upload/image`.
+- Poll as often as you like and keep thinking between steps; asking never
+  moves the card. It always says it is ready.
+- Renders start when vramux hands the card over, which can take a few
+  minutes; your next reply afterwards is slow while your model reloads
+  (§3). Queue every prompt you need at once, not one per turn.
+- A failure shows up in the prompt's history status. A 403 from a private
+  stack means you are not on its list, by design.
+- Do not load it with `/api/generate` (refused with 409), do not use
+  `/m/` or `/gpu/evict` for it, do not lease around it, do not `docker`
+  or `nvidia-smi`, and do not call the stack's internal port.
 
 ## 2. The priority convention
 
