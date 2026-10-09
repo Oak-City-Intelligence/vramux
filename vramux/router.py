@@ -39,6 +39,7 @@ from .peers import PeerUids
 from .registry import ModelRegistry
 from .residency import BackendLoading, ClientGone, ResidencyArbiter
 from .scheduler import Scheduler
+from .standin import Front
 from .translate import (
     _JSON_GRAMMAR,
     _is_load_request,
@@ -184,6 +185,7 @@ class Router:
         broker: Optional[Broker] = None,
         scheduler: Optional[Scheduler] = None,
         identity: Optional[PeerUids] = None,
+        serve_fronts: bool = True,
     ) -> None:
         self.registry = registry
         self.arbiter = arbiter
@@ -192,6 +194,12 @@ class Router:
         # Who is calling, for entries with `allow_uids`. Read only when a
         # route names such an entry, or lists entries while one exists.
         self.identity = identity or PeerUids()
+        # Stand-in fronts (`front_port:`), one per entry, and the listeners
+        # serving them. `serve_fronts=False` builds them without binding,
+        # for a test that serves a front's app itself.
+        self.serve_fronts = serve_fronts
+        self._fronts: Dict[str, Front] = {}
+        self._front_runners: List[web.AppRunner] = []
         self._client_session: Optional[aiohttp.ClientSession] = None
         self.feed = StateFeed(self.state_payload)
 
@@ -210,8 +218,37 @@ class Router:
             # After reconcile: the stack a previous process left up is down,
             # so a restored running workflow is looked up on a fresh stack.
             self.scheduler.start()
+        if self.serve_fronts:
+            await self._start_fronts()
+
+    def front(self, tag: str) -> Front:
+        if tag not in self._fronts:
+            self._fronts[tag] = Front(self, tag)
+        return self._fronts[tag]
+
+    async def _start_fronts(self) -> None:
+        """A listener on loopback per fronted entry, in this process. One that
+        cannot bind is logged and skipped: the rest of vramux still serves."""
+        if self.scheduler is None or self.scheduler.standin is None:
+            return
+        for spec in self.registry.all():
+            if spec.front_port is None:
+                continue
+            runner = web.AppRunner(self.front(spec.tag).app(), access_log=None)
+            await runner.setup()
+            try:
+                await web.TCPSite(runner, "127.0.0.1", spec.front_port).start()
+            except OSError as exc:
+                log.error("%s: cannot listen on front port %d: %s", spec.tag, spec.front_port, exc)
+                await runner.cleanup()
+                continue
+            self._front_runners.append(runner)
+            log.info("%s: fronted on 127.0.0.1:%d", spec.tag, spec.front_port)
 
     async def cleanup(self, _app: web.Application) -> None:
+        for runner in self._front_runners:
+            await runner.cleanup()
+        self._front_runners.clear()
         await self.feed.close()
         if self.scheduler is not None:
             await self.scheduler.close()
@@ -250,6 +287,15 @@ class Router:
                     or (uid is not None and uid in spec.allow_uids))
 
         return ok
+
+    @staticmethod
+    def fronted(spec) -> web.Response:
+        """A fronted stack is started by the scheduler and nothing else."""
+        return web.json_response({
+            "error": f"{spec.tag} runs only for queued work: send prompts to its front "
+                     f"(127.0.0.1:{spec.front_port}), or hold it for a person with "
+                     f"POST /gpu/jobs/window",
+        }, status=409)
 
     @staticmethod
     def refused(spec) -> web.Response:
@@ -821,6 +867,8 @@ class Router:
             return self.refused(spec)
         if _is_unload_request(body):
             return await self._handle_unload(model, spec)
+        if spec.front_port is not None:
+            return self.fronted(spec)
         if _is_load_request(body):
             return await self._handle_load(model, spec, request)
         try:
@@ -863,6 +911,8 @@ class Router:
             return self.refused(spec)
         if _is_unload_request(body):
             return await self._handle_unload(model, spec)
+        if spec.front_port is not None:
+            return self.fronted(spec)
         if _is_load_request(body):
             return await self._handle_load(model, spec, request)
         try:
@@ -898,6 +948,8 @@ class Router:
             return web.json_response({"error": f"model '{model}' not found"}, status=404)
         if not self.allowed(request, spec):
             return self.refused(spec)
+        if spec.front_port is not None:
+            return self.fronted(spec)
         try:
             await self.arbiter.acquire(spec, gone=_gone(request))
         except BackendLoading as exc:
@@ -972,6 +1024,8 @@ class Router:
             return web.json_response({"error": f"model '{model}' not found"}, status=404)
         if not self.allowed(request, spec):
             return self.refused(spec)
+        if spec.front_port is not None:
+            return self.fronted(spec)
         try:
             await self.arbiter.acquire(spec, gone=_gone(request))
         except BackendLoading as exc:
@@ -1026,6 +1080,9 @@ class Router:
             )
         if not self.allowed(request, spec):
             return self.refused(spec)
+        if spec.front_port is not None:
+            # The same answers as its front port: polling never loads it.
+            return await self.front(spec.tag).handle(request, request.match_info.get("path", ""))
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return web.json_response(
                 {"error": "websockets are not proxied; use the backend's own port"},
@@ -1216,9 +1273,10 @@ def make_app(
     broker: Optional[Broker] = None,
     scheduler: Optional[Scheduler] = None,
     identity: Optional[PeerUids] = None,
+    serve_fronts: bool = True,
 ) -> web.Application:
     app = web.Application(client_max_size=64 * 1024 * 1024)
-    r = Router(registry, arbiter, broker, scheduler, identity)
+    r = Router(registry, arbiter, broker, scheduler, identity, serve_fronts)
     # Reachable from the app so a test can look at the state feed's watchers
     # without going through a socket to ask.
     app[ROUTER] = r

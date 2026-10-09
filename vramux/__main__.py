@@ -38,6 +38,7 @@ from .residency import (
     ResidencyArbiter,
 )
 from .scheduler import Scheduler
+from .standin import StandIn, default_standin_dir
 
 
 def _serve(args: argparse.Namespace) -> None:
@@ -84,7 +85,10 @@ def _serve(args: argparse.Namespace) -> None:
     arbiter.use_outrankers(broker.outrankers)
     # The card's two tenants. Always built — it does nothing until a model
     # with `jobs:` has a job — so the job API answers the same on every box.
-    scheduler = Scheduler(registry, arbiter, JobStore(default_jobs_file()))
+    store = JobStore(default_jobs_file())
+    # What fronted entries keep between flips: snapshots, held uploads,
+    # copies of outputs. Only written to once an entry has a `front_port`.
+    scheduler = Scheduler(registry, arbiter, store, StandIn(default_standin_dir(), store))
     app = make_app(registry, arbiter, broker, scheduler)
     # aiohttp waits 60s by default for open requests to finish before cleanup,
     # and a `vramux top` console or a long generation keeps one open for good.

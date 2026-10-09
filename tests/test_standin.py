@@ -1,0 +1,457 @@
+"""The stand-in: a workflow server's API on a front port, answered by vramux
+while the stack is stopped and proxied while the scheduler has it running.
+
+The arbiter is the fake one the scheduler tests use, so its event log is the
+record of every start and stop; the workflow server is a real aiohttp app.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import socket
+import stat
+
+import aiohttp
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from vramux import residency, scheduler as sched_mod, standin as standin_mod
+from vramux.jobs import CANCELLED, DONE, JobStore
+from vramux.peers import PeerUids
+from vramux.router import ROUTER, make_app
+from vramux.scheduler import RENDER, Scheduler
+from vramux.standin import StandIn
+
+from test_identity import Caller
+from test_residency import spec
+from test_scheduler import STACK, FakeStack, Reg, StackArbiter, stack_spec, until
+
+LLM = "llm:27b"
+GRAPH = {"3": {"class_type": "KSampler", "inputs": {}}, "9": {"class_type": "SaveImage", "inputs": {}}}
+
+
+class FrontStack(FakeStack):
+    """A workflow server with the routes a client polls, uploads and a socket."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bodies = []        # every /prompt body, as sent
+        self.order = []         # ("upload", name) and ("prompt", id), in arrival order
+        self.uploads = {}
+        self.passed = []        # (path, body) of /queue and /interrupt posts
+
+    def app(self) -> web.Application:
+        app = super().app()
+        app.router.add_get("/object_info", self.json({"KSampler": {"name": "KSampler"},
+                                                      "SaveImage": {"name": "SaveImage"}}))
+        app.router.add_get("/embeddings", self.json(["emb-a"]))
+        app.router.add_get("/extensions", self.json(["/extensions/core/x.js"]))
+        app.router.add_get("/models", self.json(["checkpoints", "loras"]))
+        app.router.add_get("/models/checkpoints", self.json(["sd.safetensors"]))
+        app.router.add_get("/models/loras", self.json(["a.safetensors"]))
+        app.router.add_get("/view", self.view)
+        app.router.add_post("/upload/image", self.upload)
+        app.router.add_post("/queue", self.record)
+        app.router.add_post("/interrupt", self.record)
+        app.router.add_get("/ws", self.ws)
+        return app
+
+    @staticmethod
+    def json(body):
+        async def handler(_request):
+            return web.json_response(body)
+        return handler
+
+    async def get_stats(self, _request):
+        return web.json_response({"system": {"os": "posix"}, "devices": [{"name": "card"}]})
+
+    async def post_prompt(self, request):
+        body = await request.json()
+        self.bodies.append(body)
+        n = self._n
+        self._n += 1
+        self.prompts.append(body["prompt"])
+        if n in self.refuse:
+            return web.json_response(
+                {"error": {"message": "Prompt outputs failed validation"},
+                 "node_errors": {"3": "bad"}}, status=400,
+            )
+        pid = body.get("prompt_id") or f"p{n}"
+        self.order.append(("prompt", pid))
+        self.extra[pid] = dict(body.get("extra_data") or {})
+        self.queue.append([n, pid])
+        asyncio.get_running_loop().create_task(self._render(n, pid))
+        return web.json_response({"prompt_id": pid, "number": n, "node_errors": {}})
+
+    async def view(self, request):
+        return web.Response(body=b"png:" + request.query["filename"].encode(),
+                            content_type="image/png")
+
+    async def upload(self, request):
+        form = await request.post()
+        image = form["image"]
+        self.uploads[image.filename] = image.file.read()
+        self.order.append(("upload", image.filename))
+        return web.json_response({"name": image.filename, "subfolder": "", "type": "input"})
+
+    async def record(self, request):
+        self.passed.append((request.path, await request.json()))
+        return web.Response(status=200)
+
+    async def ws(self, request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "hello", "sid": request.query.get("clientId")})
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                await ws.send_str("echo:" + msg.data)
+        return ws
+
+
+@pytest.fixture(autouse=True)
+def fast(monkeypatch):
+    monkeypatch.setattr(residency, "_BUSY_POLL", 0.01)
+    monkeypatch.setattr(sched_mod, "_TICK", 0.02)
+    monkeypatch.setattr(sched_mod, "_HISTORY_POLL", 0.01)
+    monkeypatch.setattr(sched_mod, "_WINDOW_POLL", 0.02)
+    monkeypatch.setattr(sched_mod, "_HANDOVER_POLL", 0.01)
+    monkeypatch.setattr(sched_mod, "_FLIP_RETRY", 0.1)
+    monkeypatch.setattr(standin_mod, "_WS_POLL", 0.02)
+    # Nothing flips until a test says so.
+    monkeypatch.setattr(sched_mod, "QUIET_GRACE", 3600.0)
+
+
+class Rig:
+    pass
+
+
+@pytest.fixture
+async def rig(tmp_path, monkeypatch):
+    fake = FrontStack()
+    stack_server = TestServer(fake.app())
+    await stack_server.start_server()
+    opened = []
+
+    async def build(allow_uids=None, serve_fronts=False, front_port=1):
+        r = Rig()
+        r.fake = fake
+        r.arbiter = StackArbiter(str(stack_server.make_url("")).rstrip("/"),
+                                 drain_timeout=0.2, startup_timeout=5.0, busy_wait=5.0)
+
+        async def no_reconcile(_specs):
+            return None
+
+        r.arbiter.reconcile = no_reconcile
+        extra = {"allow_uids": frozenset(allow_uids), "private": True} if allow_uids else {}
+        r.stack = stack_spec(front_port=front_port, **extra)
+        r.store = JobStore(tmp_path / "jobs.json")
+        r.standin = StandIn(tmp_path / "standin", r.store)
+        r.sch = Scheduler(Reg(r.stack, spec(LLM)), r.arbiter, r.store, r.standin)
+        r.caller = Caller()
+        app = make_app(Reg(r.stack, spec(LLM)), r.arbiter, scheduler=r.sch,
+                       identity=PeerUids(r.caller.read), serve_fronts=serve_fronts)
+        r.main = TestClient(TestServer(app))
+        await r.main.start_server()
+        r.router = app[ROUTER]
+        r.front = TestClient(TestServer(r.router.front(STACK).app()))
+        await r.front.start_server()
+        opened.extend([r.front, r.main])
+        await r.arbiter.acquire(spec(LLM))
+        r.arbiter.release(LLM)
+        return r
+
+    yield build
+    for client in opened:
+        await client.close()
+    await stack_server.close()
+
+
+def flip_now(r, monkeypatch):
+    """Let the scheduler run what is queued: the language models are quiet."""
+    monkeypatch.setattr(sched_mod, "QUIET_GRACE", 0.0)
+    r.sch.wake()
+
+
+async def stopped_after_render(r):
+    await until(lambda: r.sch.mode != RENDER and f"stop:{STACK}" in r.arbiter.events
+                and STACK not in {x.tag for x in r.arbiter.residents}, timeout=5)
+
+
+READ_ROUTES = ["/system_stats", "/queue", "/object_info", "/object_info/KSampler", "/models",
+               "/models/checkpoints", "/embeddings", "/extensions", "/history", "/history/x",
+               "/prompt", "/view?filename=a.png&type=output"]
+
+
+# ---- stopped: answers, never a start --------------------------------------------
+
+
+async def test_polling_every_read_route_while_stopped_starts_nothing(rig, caplog):
+    r = await rig()
+    caplog.set_level(logging.INFO)
+    for _ in range(3):
+        for route in READ_ROUTES:
+            for prefix in ("", "/api"):
+                resp = await r.front.get(prefix + route)
+                assert resp.status in (200, 404, 503), (route, resp.status)
+                if resp.status == 503:
+                    assert resp.headers["Retry-After"]
+        # The main port's /m/ route answers the same and does not load either.
+        assert (await r.main.get(f"/m/{STACK}/system_stats")).status == 200
+        assert (await r.main.get(f"/m/{STACK}/queue")).status == 200
+    stats = await (await r.front.get("/system_stats")).json()
+    assert stats["vramux"]["stack"] == "stopped"
+    queue = await (await r.front.get("/api/queue")).json()
+    assert queue == {"queue_running": [], "queue_pending": []}
+    assert await (await r.front.get("/history")).json() == {}
+    unknown = await r.front.get("/some/other/route")
+    assert unknown.status == 503 and unknown.headers["Retry-After"]
+    # Loading it by hand is refused: only the scheduler starts it.
+    assert (await r.main.post("/api/generate", json={"model": STACK})).status == 409
+    assert (await r.main.post("/api/chat", json={"model": STACK})).status == 409
+
+    assert r.arbiter.events == [f"start:{LLM}"], "nothing started, nothing stopped"
+    assert r.fake.prompts == []
+    assert "swapping model" not in caplog.text
+
+
+async def test_a_prompt_while_stopped_is_queued_and_its_id_runs_end_to_end(rig, monkeypatch):
+    r = await rig()
+    first = await (await r.front.post("/prompt", json={
+        "prompt": GRAPH, "client_id": "agent-1", "extra_data": {"note": "x"}})).json()
+    second = await (await r.front.post("/api/prompt", json={
+        "prompt": GRAPH, "prompt_id": "mine-2"})).json()
+    assert set(first) == {"prompt_id", "number", "node_errors"} and first["node_errors"] == {}
+    assert second["prompt_id"] == "mine-2" and second["number"] == first["number"] + 1
+    dup = await r.front.post("/prompt", json={"prompt": GRAPH, "prompt_id": "mine-2"})
+    assert dup.status == 400
+    empty = await r.front.post("/prompt", json={"client_id": "a"})
+    assert empty.status == 400 and (await empty.json())["error"]["type"] == "no_prompt"
+
+    queue = await (await r.front.get("/queue")).json()
+    assert [row[1] for row in queue["queue_pending"]] == [first["prompt_id"], "mine-2"]
+    assert queue["queue_pending"][0][3] == {"note": "x", "client_id": "agent-1"}
+    assert r.arbiter.events == [f"start:{LLM}"], "queued, nothing moved"
+
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    # The stack was handed the same ids and the client's own fields.
+    assert [b["prompt_id"] for b in r.fake.bodies] == [first["prompt_id"], "mine-2"]
+    assert r.fake.bodies[0]["client_id"] == "agent-1"
+    assert r.fake.bodies[0]["extra_data"]["note"] == "x"
+    assert set(r.fake.history) == {first["prompt_id"], "mine-2"}
+
+    assert (await (await r.front.get("/queue")).json())["queue_pending"] == []
+    one = await (await r.front.get(f"/history/{first['prompt_id']}")).json()
+    entry = one[first["prompt_id"]]
+    assert entry["status"]["status_str"] == "success" and entry["status"]["completed"]
+    assert entry["outputs"]["9"]["images"][0]["filename"] == f"{first['prompt_id']}.png"
+    assert entry["prompt"][1] == first["prompt_id"]
+    every = await (await r.front.get("/api/history")).json()
+    assert list(every) == [first["prompt_id"], "mine-2"]
+    assert list(await (await r.front.get("/history?max_items=1")).json()) == ["mine-2"]
+
+
+async def test_one_flip_runs_the_batch_and_stops_the_stack_after(rig, monkeypatch, caplog):
+    r = await rig()
+    caplog.set_level(logging.INFO)
+    for _ in range(3):
+        await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    assert all(j.state == DONE for j in r.store.all())
+    assert r.arbiter.events == [
+        f"start:{LLM}", f"stop:{LLM}", f"start:{STACK}",   # one flip to render
+        f"stop:{STACK}",                                    # stopped at the flip back
+    ]
+    # Nothing brings it back: polling, idling, the next chat request.
+    for route in READ_ROUTES:
+        await r.front.get(route)
+    await r.arbiter.acquire(spec(LLM))
+    r.arbiter.release(LLM)
+    await asyncio.sleep(0.2)
+    assert r.arbiter.events[-2:] == [f"stop:{STACK}", f"start:{LLM}"]
+    assert caplog.text.count("swapping model") == 1
+
+
+async def test_a_prompt_submitted_mid_render_rides_the_same_flip(rig, monkeypatch):
+    r = await rig()
+    r.fake.gate = asyncio.Event()
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await until(lambda: r.fake.bodies)
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    r.fake.gate.set()
+    await stopped_after_render(r)
+    assert len(r.fake.bodies) == 2
+    assert r.arbiter.events.count(f"start:{STACK}") == 1
+
+
+async def test_outputs_are_served_after_the_stack_stops(rig, monkeypatch, tmp_path):
+    r = await rig()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    resp = await r.front.get(f"/view?filename={pid}.png&subfolder=&type=output")
+    assert resp.status == 200
+    assert await resp.read() == f"png:{pid}.png".encode()
+    assert resp.headers["Content-Type"] == "image/png"
+    assert (await r.front.get("/view?filename=other.png&type=output")).status == 404
+    assert (await r.front.get("/view?filename=../jobs.json&type=output")).status == 404
+    for path in [tmp_path / "standin", *(tmp_path / "standin").rglob("*")]:
+        if path.is_dir():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
+    # The copy goes with the job.
+    job = r.store.all()[0]
+    r.standin.forget_job(job)
+    assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 404
+
+
+async def test_history_survives_a_restart(rig, monkeypatch, tmp_path):
+    r = await rig()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    await r.store.flush()
+    await r.standin.close()
+    store = JobStore(tmp_path / "jobs.json")
+    r.sch.store = store
+    r.sch.standin = StandIn(tmp_path / "standin", store)
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["status"]["status_str"] == "success"
+    assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 200
+
+
+async def test_an_upload_while_stopped_is_held_and_replayed_before_the_prompt(rig, monkeypatch):
+    r = await rig()
+    form = aiohttp.FormData()
+    form.add_field("image", b"PNGDATA", filename="in.png", content_type="image/png")
+    form.add_field("overwrite", "true")
+    resp = await r.front.post("/upload/image", data=form)
+    assert resp.status == 200
+    assert await resp.json() == {"name": "in.png", "subfolder": "", "type": "input"}
+    # Held, and viewable as the input it will be.
+    held = await r.front.get("/api/view?filename=in.png&type=input")
+    assert held.status == 200 and await held.read() == b"PNGDATA"
+    pid = (await (await r.front.post("/prompt", json={"prompt": {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "in.png"}}}})).json())["prompt_id"]
+    assert r.arbiter.events == [f"start:{LLM}"]
+
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    assert r.fake.order == [("upload", "in.png"), ("prompt", pid)]
+    assert r.fake.uploads["in.png"] == b"PNGDATA"
+    assert r.standin.held_uploads(STACK) == []
+
+
+async def test_a_refused_prompt_lands_in_its_history_as_failed(rig, monkeypatch):
+    r = await rig()
+    r.fake.refuse = {0}
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["status"]["status_str"] == "error" and entry["status"]["completed"] is False
+    assert "validation" in entry["status"]["messages"][0][1]["exception_message"]
+
+
+async def test_delete_and_interrupt_cancel_what_has_not_started(rig):
+    r = await rig()
+    a = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    b = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    c = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    assert (await r.front.post("/queue", json={"delete": [a]})).status == 200
+    assert (await r.front.post("/api/interrupt", json={"prompt_id": b})).status == 200
+    pending = (await (await r.front.get("/queue")).json())["queue_pending"]
+    assert [row[1] for row in pending] == [c]
+    assert (await r.front.post("/queue", json={"clear": True})).status == 200
+    assert (await (await r.front.get("/queue")).json())["queue_pending"] == []
+    assert {j.state for j in r.store.all()} == {CANCELLED}
+    assert r.arbiter.events == [f"start:{LLM}"] and r.fake.passed == []
+
+
+# ---- running: proxied --------------------------------------------------------------
+
+
+async def test_while_running_requests_and_the_socket_are_proxied(rig, monkeypatch):
+    r = await rig()
+    r.fake.gate = asyncio.Event()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await until(lambda: r.router.front(STACK).up() is not None and r.fake.bodies)
+
+    stats = await (await r.front.get("/system_stats")).json()
+    assert stats == {"system": {"os": "posix"}, "devices": [{"name": "card"}]}, "the stack's own"
+    queue = await (await r.front.get("/queue")).json()
+    assert [row[1] for row in queue["queue_running"]] == [pid]
+    await r.front.post("/interrupt", json={})
+    assert r.fake.passed == [("/interrupt", {})], "a running prompt is the stack's to stop"
+
+    ws = await r.front.ws_connect("/ws?clientId=agent-1")
+    hello = await ws.receive_json(timeout=2)
+    assert hello == {"type": "hello", "sid": "agent-1"}
+    await ws.send_str("ping")
+    assert (await ws.receive(timeout=2)).data == "echo:ping"
+
+    # An open socket does not hold the card: the render ends, the stack stops,
+    # and the socket stays open reporting the queue.
+    r.fake.gate.set()
+    await stopped_after_render(r)
+    msg = await ws.receive_json(timeout=2)
+    assert msg["type"] == "status" and msg["data"]["sid"] == "agent-1"
+    assert not ws.closed
+    await ws.close()
+
+
+async def test_a_socket_opened_while_stopped_reports_the_queue(rig):
+    r = await rig()
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    ws = await r.front.ws_connect("/ws")
+    msg = await ws.receive_json(timeout=2)
+    assert msg["type"] == "status"
+    assert msg["data"]["status"]["exec_info"]["queue_remaining"] == 1
+    await ws.close()
+    assert r.arbiter.events == [f"start:{LLM}"]
+
+
+# ---- identity on the front -----------------------------------------------------------
+
+
+async def test_the_front_refuses_a_uid_it_does_not_list(rig):
+    r = await rig(allow_uids={4242})
+    for uid in (1000, 0, None):
+        r.caller.uid = uid
+        for route in ("/system_stats", "/queue", "/history", "/api/object_info"):
+            resp = await r.front.get(route)
+            assert resp.status == 403, (uid, route)
+            assert "llm" not in await resp.text()
+        assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 403
+        assert (await r.main.get(f"/m/{STACK}/queue")).status == 403
+        with pytest.raises(aiohttp.WSServerHandshakeError):
+            await r.front.ws_connect("/ws")
+    assert r.store.all() == []
+
+    r.caller.uid = 4242
+    assert (await r.front.get("/system_stats")).status == 200
+    assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 200
+    assert (await r.main.get(f"/m/{STACK}/queue")).status == 200
+    assert len(r.store.all()) == 1
+
+
+# ---- the listener ----------------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def test_vramux_listens_on_the_front_port(rig):
+    port = _free_port()
+    r = await rig(serve_fronts=True, front_port=port)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"http://127.0.0.1:{port}/system_stats") as resp:
+            assert resp.status == 200
+            assert (await resp.json())["vramux"]["stack"] == "stopped"
