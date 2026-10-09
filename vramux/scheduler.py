@@ -555,6 +555,8 @@ class Scheduler:
             if where == "queued":
                 await self._follow(spec, base, job, wf)
                 return
+            if self._withdrawn(job, wf):
+                return
             log.info("job %s workflow %d: prompt %s is gone from %s",
                      job.id, wf.index, wf.prompt_id, spec.tag)
         elif wf.state == RUNNING and await self._adopt(base, job, wf):
@@ -681,6 +683,8 @@ class Scheduler:
                 continue
             absent += 1
             if absent >= _GONE_AFTER:
+                if self._withdrawn(job, wf):
+                    return
                 if wf.attempts >= MAX_ATTEMPTS:
                     self.store.mark_failed(
                         job, wf, f"{spec.tag} dropped the prompt after "
@@ -693,6 +697,15 @@ class Scheduler:
                 if wf.state != RUNNING:
                     return
                 absent = 0
+
+    def _withdrawn(self, job: Job, wf: Workflow) -> bool:
+        """Cancel a vanished prompt its client deleted from the stack's queue."""
+        if not wf.withdrawn:
+            return False
+        log.info("job %s workflow %d: prompt %s was deleted from the stack's queue by "
+                 "its client; cancelled, not resubmitted", job.id, wf.index, wf.prompt_id)
+        self.store.mark_cancelled(job, wf)
+        return True
 
     async def _settle(self, spec: ModelSpec, base: str, job: Job, wf: Workflow,
                       entry: Dict) -> None:

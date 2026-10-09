@@ -649,13 +649,21 @@ class Front:
         it already has."""
         body = await self._read_json(request)
         if isinstance(body, dict):
-            if body.get("clear"):
-                for job, wf in self._workflows():
-                    if wf.state == PENDING:
-                        self.store.cancel_workflow(job, wf)
-            for pid in body.get("delete") or []:
-                if isinstance(pid, str):
-                    self._cancel(pid)
+            base = self.up()
+            server = await self.standin._get_json(f"{base}/queue") if base else None
+            # What the stack will drop: its pending rows, never its running one.
+            on_stack = {row[1] for row in (server or {}).get("queue_pending") or []
+                        if isinstance(row, list) and len(row) > 1}
+            named = {p for p in body.get("delete") or [] if isinstance(p, str)}
+            for job, wf in self._workflows():
+                pid = self._id(job, wf)
+                if not (body.get("clear") or pid in named or wf.prompt_id in named):
+                    continue
+                if wf.state == PENDING:
+                    self.store.cancel_workflow(job, wf)
+                elif wf.state == RUNNING and (pid in on_stack or wf.prompt_id in on_stack):
+                    wf.withdrawn = True
+                    self.store.changed()
         self.scheduler.wake()
         return await self._pass_on(request, rest)
 

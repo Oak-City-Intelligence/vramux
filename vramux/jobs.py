@@ -114,6 +114,7 @@ def _workflow_from(row) -> "Workflow":
         attempts=_typed(row.get("attempts", 0), int, "attempts"),
         front=_typed(row.get("front"), dict, "front", optional=True),
         history=_typed(row.get("history"), dict, "history", optional=True),
+        withdrawn=_typed(row.get("withdrawn", False), bool, "withdrawn"),
     )
     if state not in _STATES:
         # A state this version does not know is not a reason to lose the
@@ -160,6 +161,10 @@ class Workflow:
     # The stack's history entry for the prompt, minus the graph, kept so the
     # front can answer `/history` after the stack has stopped.
     history: Optional[Dict[str, Any]] = None
+    # Deleted from the stack's own queue by its client, through a front. A
+    # prompt that then vanishes from the stack was withdrawn, not lost, and
+    # is cancelled rather than submitted again.
+    withdrawn: bool = False
 
     @property
     def front_id(self) -> Optional[str]:
@@ -176,6 +181,8 @@ class Workflow:
             row["front"] = self.front
         if self.history is not None:
             row["history"] = self.history
+        if self.withdrawn:
+            row["withdrawn"] = True
         return row
 
 
@@ -356,6 +363,14 @@ class JobStore:
         self._finish_if_done(job)
         self.changed()
         return True
+
+    def mark_cancelled(self, job: Job, wf: Workflow) -> None:
+        """A workflow its client withdrew after it was handed to the stack."""
+        wf.state = CANCELLED
+        if all(w.state == CANCELLED for w in job.workflows):
+            job.cancelled = True
+        self._finish_if_done(job)
+        self.changed()
 
     def mark_running(self, job: Job, wf: Workflow) -> None:
         wf.state = RUNNING

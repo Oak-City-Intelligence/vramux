@@ -100,8 +100,22 @@ class FrontStack(FakeStack):
         return web.json_response({"name": image.filename, "subfolder": "", "type": "input"})
 
     async def record(self, request):
-        self.passed.append((request.path, await request.json()))
+        body = await request.json()
+        self.passed.append((request.path, body))
+        if request.path == "/queue":
+            # As the server does: only pending rows can be deleted.
+            gone = set(body.get("delete") or [])
+            self.deleted = getattr(self, "deleted", set()) | gone
+            self.queue = self.queue[:1] + [row for row in self.queue[1:] if row[1] not in gone]
         return web.Response(status=200)
+
+    async def _render(self, n, pid):
+        if self.gate is not None:
+            await self.gate.wait()
+        if pid in getattr(self, "deleted", ()):
+            return
+        await asyncio.sleep(self.render_s)
+        self.complete(pid, error=n in self.fail)
 
     async def ws(self, request):
         ws = web.WebSocketResponse()
@@ -531,3 +545,21 @@ async def test_a_running_render_is_not_evicted_by_hand(rig, monkeypatch):
     r.fake.gate.set()
     await stopped_after_render(r)
     assert all(j.state == DONE for j in r.store.all())
+
+
+async def test_a_prompt_its_client_deletes_from_the_stacks_queue_is_not_resubmitted(rig, monkeypatch):
+    r = await rig()
+    r.fake.gate = asyncio.Event()
+    r.fake.queue.append([99, "a-person-at-the-browser"])   # running ahead of ours
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await until(lambda: r.fake.bodies)
+    pending = (await (await r.front.get("/queue")).json())["queue_pending"]
+    assert pid in [row[1] for row in pending], "handed to the stack, waiting there"
+    assert (await r.front.post("/queue", json={"delete": [pid]})).status == 200
+    assert r.fake.passed == [("/queue", {"delete": [pid]})]
+    r.fake.gate.set()
+    await stopped_after_render(r)
+    assert len(r.fake.bodies) == 1, "withdrawn, not dropped: never submitted again"
+    [job] = r.store.all()
+    assert job.state == CANCELLED
