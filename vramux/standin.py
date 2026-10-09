@@ -664,8 +664,18 @@ class Front:
         the running prompt's business, which only a running stack has."""
         body = await self._read_json(request)
         pid = body.get("prompt_id") if isinstance(body, dict) else None
-        if isinstance(pid, str) and self._cancel(pid):
-            return web.Response(status=200)
+        if pid:
+            if isinstance(pid, str) and self._cancel(pid):
+                return web.Response(status=200)
+            # Named, and not pending here: only the executing prompt is
+            # interrupted, never whatever happens to run. A server that
+            # ignores the id would stop the wrong one, so it is not asked.
+            base = self.up()
+            server = await self.standin._get_json(f"{base}/queue") if base else None
+            running = {row[1] for row in (server or {}).get("queue_running") or []
+                       if isinstance(row, list) and len(row) > 1}
+            if pid not in running:
+                return web.Response(status=200)
         return await self._pass_on(request, rest)
 
     async def _pass_on(self, request: web.Request, rest: str) -> web.StreamResponse:

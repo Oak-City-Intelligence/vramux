@@ -425,8 +425,12 @@ async def test_while_running_requests_and_the_socket_are_proxied(rig, monkeypatc
     assert stats == {"system": {"os": "posix"}, "devices": [{"name": "card"}]}, "the stack's own"
     queue = await (await r.front.get("/queue")).json()
     assert [row[1] for row in queue["queue_running"]] == [pid]
+    await r.front.post("/interrupt", json={"prompt_id": "someone-elses"})
+    assert r.fake.passed == [], "an id that is not executing interrupts nothing"
+    await r.front.post("/interrupt", json={"prompt_id": pid})
     await r.front.post("/interrupt", json={})
-    assert r.fake.passed == [("/interrupt", {})], "a running prompt is the stack's to stop"
+    assert r.fake.passed == [("/interrupt", {"prompt_id": pid}), ("/interrupt", {})], \
+        "the executing prompt, or no id, is the stack's to stop"
 
     ws = await r.front.ws_connect("/ws?clientId=agent-1")
     hello = await ws.receive_json(timeout=2)
