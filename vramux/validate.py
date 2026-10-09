@@ -17,10 +17,13 @@ server can overrule:
   show, or filled by uploads the front holds);
 * no output node at all.
 
-A node whose inputs the server reshapes as it validates (dynamic inputs),
-or whose definition the snapshot lacks, is taken as valid and not walked
-past: what is behind it is the server's to judge. A prompt with a class the
-server might swap for another is not judged at all.
+A node with an input the server reshapes as it validates (a dynamic input),
+or one the snapshot does not spell out, is not judged itself, but the
+server still walks every link under a name the node declares, whatever its
+type: those links are followed through it, held to the checks the server
+makes of any link (the node is in the prompt, the slot exists), and what
+fails behind it fails it. A prompt with a class the server might swap for
+another, or whose definition the snapshot lacks, is not judged at all.
 """
 
 from __future__ import annotations
@@ -117,12 +120,95 @@ class _Walk:
         names = [o for o in options if o not in _NOT_FILES]
         return bool(names) and all(isinstance(o, str) and o in self.files for o in names)
 
+    def _link(self, node_id: str, name: str, val: list, kind: Any, info: list,
+              visiting: List[str], typed: bool) -> Tuple[bool, Optional[dict]]:
+        """Follow one linked input as the server does: whether the node stays
+        valid, and the error the link puts on it, if any."""
+        if len(val) != 2:
+            return False, {
+                "type": "bad_linked_input",
+                "message": "Bad linked input, must be a length-2 list of "
+                           "[node_id, slot_index]",
+                "details": name,
+                "extra_info": {"input_name": name, "input_config": info,
+                               "received_value": val}}
+        source_id = val[0]
+        try:
+            source = self.prompt[source_id]
+            source_def = self.defs.get(source.get("class_type"))
+            if not _complete(source_def):
+                return True, None
+            received = tuple(source_def["output"])[val[1]]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise _Raised(exc)
+        if typed and not type_fits(received, kind):
+            return False, {
+                "type": "return_type_mismatch",
+                "message": "Return type mismatch between linked nodes",
+                "details": f"{name}, received_type({received}) mismatch "
+                           f"input_type({kind})",
+                "extra_info": {"input_name": name, "input_config": info,
+                               "received_type": received, "linked_node": val}}
+        visiting.append(node_id)
+        try:
+            upstream = self.node(source_id, visiting)
+        except _Raised as exc:
+            self.validated[source_id] = (False, [{
+                "type": "exception_during_inner_validation",
+                "message": "Exception when validating inner node",
+                "details": str(exc),
+                "extra_info": {"input_name": name, "input_config": info,
+                               "exception_message": str(exc),
+                               "exception_type": exc.kind, "traceback": [],
+                               "linked_node": val}}], source_id)
+            return False, None
+        finally:
+            visiting.pop()
+        return upstream[0] is not False, None
+
+    def _links_only(self, node_id: str, visiting: List[str]) -> Tuple[bool, list, str]:
+        """A node not judged here still has its links walked by the server,
+        whatever their types: follow those under declared, non-dynamic
+        names, and take the node as failed only when what is behind it fails
+        or a link raises. Its own values and types are the server's."""
+        node = self.prompt[node_id]
+        inputs = node.get("inputs")
+        d = self.defs.get(node.get("class_type"))
+        if not isinstance(inputs, dict) or not isinstance(d, dict) \
+                or not isinstance(d.get("input"), dict):
+            return True, [], node_id
+        valid = True
+        errors: List[dict] = []
+        for category in ("required", "optional"):
+            section = d["input"].get(category)
+            if not isinstance(section, dict):
+                continue
+            for name, raw in section.items():
+                if not isinstance(raw, list) or not raw or _dynamic(raw[0]):
+                    continue
+                val = inputs.get(name)
+                if not isinstance(val, list):
+                    continue
+                extra = raw[1] if len(raw) > 1 and isinstance(raw[1], dict) else {}
+                fine, error = self._link(node_id, name, val, raw[0], [raw[0], extra],
+                                         visiting, typed=False)
+                if error is not None:
+                    errors.append(error)
+                valid = valid and fine
+        ret = self.validated.get(node_id, (True, [], node_id))
+        ret = (ret[0] and valid and not errors,
+               ret[1] + [e for e in errors if e not in ret[1]], node_id)
+        self.validated[node_id] = ret
+        return ret
+
     def node(self, node_id: str, visiting: List[str]) -> Tuple[bool, list, str]:
         if node_id in self.validated:
             return self.validated[node_id]
-        if node_id in visiting or not self._judged(node_id):
-            # A cycle, or a node left to the server: nothing certain here.
+        if node_id in visiting:
+            # A cycle: nothing certain here.
             return True, [], node_id
+        if not self._judged(node_id):
+            return self._links_only(node_id, visiting)
         node = self.prompt[node_id]
         inputs = node["inputs"]
         d = self.defs[node["class_type"]]
@@ -141,50 +227,11 @@ class _Walk:
                     continue
                 val = inputs[name]
                 if isinstance(val, list):
-                    if len(val) != 2:
-                        errors.append({
-                            "type": "bad_linked_input",
-                            "message": "Bad linked input, must be a length-2 list of "
-                                       "[node_id, slot_index]",
-                            "details": name,
-                            "extra_info": {"input_name": name, "input_config": info,
-                                           "received_value": val}})
-                        continue
-                    source_id = val[0]
-                    try:
-                        source = self.prompt[source_id]
-                        source_def = self.defs.get(source.get("class_type"))
-                        if not _complete(source_def):
-                            continue
-                        received = tuple(source_def["output"])[val[1]]
-                    except (KeyError, IndexError, TypeError) as exc:
-                        raise _Raised(exc)
-                    if not type_fits(received, kind):
-                        errors.append({
-                            "type": "return_type_mismatch",
-                            "message": "Return type mismatch between linked nodes",
-                            "details": f"{name}, received_type({received}) mismatch "
-                                       f"input_type({kind})",
-                            "extra_info": {"input_name": name, "input_config": info,
-                                           "received_type": received, "linked_node": val}})
-                        continue
-                    visiting.append(node_id)
-                    try:
-                        upstream = self.node(source_id, visiting)
-                    except _Raised as exc:
-                        valid = False
-                        self.validated[source_id] = (False, [{
-                            "type": "exception_during_inner_validation",
-                            "message": "Exception when validating inner node",
-                            "details": str(exc),
-                            "extra_info": {"input_name": name, "input_config": info,
-                                           "exception_message": str(exc),
-                                           "exception_type": exc.kind, "traceback": [],
-                                           "linked_node": val}}], source_id)
-                        continue
-                    finally:
-                        visiting.pop()
-                    if upstream[0] is False:
+                    fine, error = self._link(node_id, name, val, kind, info, visiting,
+                                             typed=True)
+                    if error is not None:
+                        errors.append(error)
+                    elif not fine:
                         valid = False
                     continue
                 if isinstance(val, dict) and "__value__" in val:

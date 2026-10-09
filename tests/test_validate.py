@@ -29,6 +29,10 @@ DEFS = {
     "Switch": {"input": {"required": {"format": ["COMFY_DYNAMICCOMBO_V3", {"options": []}]}},
                "output": ["IMAGE"], "output_node": False},
     "Note": {"input": {}, "output": [], "output_node": False},
+    "SaveVideo": {"input": {"required": {"images": ["IMAGE", {}],
+                                         "format": ["COMFY_DYNAMICCOMBO_V3", {"options": []}]},
+                            "optional": {"audio": ["*", {}]}},
+                  "output": ["STRING"], "output_node": True},
 }
 ROUTES = {"/object_info": DEFS, "/models/diffusion_models": MODELS,
           "/models/loras": ["l.safetensors"]}
@@ -172,3 +176,83 @@ def test_what_the_server_might_reshape_or_swap_is_not_judged():
     assert validate(GOOD, {}) is None
     # A node without inputs is the server's to fail.
     assert validate({**GOOD, "3": {"class_type": "Decode"}}, ROUTES).ok
+
+THROUGH = {**ROUTES, "/object_info": {**DEFS, "Through": {
+    "input": {"required": {"images": ["*", {}],
+                           "format": ["COMFY_DYNAMICCOMBO_V3", {"options": []}]}},
+    "output": ["IMAGE"], "output_node": False}}}
+
+
+def video(images):
+    """GOOD with its output swapped for one the walk cannot judge."""
+    prompt = copy.deepcopy(GOOD)
+    prompt["4"] = {"class_type": "SaveVideo",
+                   "inputs": {"images": images, "format": "mp4", "format.crf": 19}}
+    return prompt
+
+
+def test_links_are_followed_through_a_node_left_to_the_server():
+    # A good prompt behind it passes; its own values are never judged.
+    verdict = validate(video(["3", 0]), ROUTES)
+    assert verdict.ok and verdict.node_errors == {}
+    prompt = video(["3", 0])
+    prompt["4"]["inputs"]["audio"] = ["1", 0]
+    assert validate(prompt, ROUTES).ok, "no type is held against a node left to the server"
+
+    # The output itself links to a node not in the prompt.
+    verdict = validate(video(["130", 0]), ROUTES)
+    assert not verdict.ok
+    err = verdict.node_errors["4"]["errors"][0]
+    assert err["type"] == "exception_during_validation"
+    assert err["details"] == "'130'" and err["extra_info"]["exception_type"] == "KeyError"
+
+    # A slot the source does not have, behind two nodes left to the server.
+    prompt = video(["5", 0])
+    prompt["5"] = {"class_type": "Through", "inputs": {"images": ["3", 1], "format": "x"}}
+    verdict = validate(prompt, THROUGH)
+    assert not verdict.ok
+    err = verdict.node_errors["5"]["errors"][0]
+    assert err["type"] == "exception_during_inner_validation"
+    assert err["details"] == "tuple index out of range"
+    assert err["extra_info"]["exception_type"] == "IndexError"
+    assert err["extra_info"]["linked_node"] == ["5", 0]
+
+    # A file missing upstream fails the output, attached where it lies.
+    prompt = video(["3", 0])
+    prompt["2"]["inputs"]["model"] = ["5", 0]
+    prompt["5"] = {"class_type": "LoraLoader",
+                   "inputs": {"model": ["1", 0], "lora_name": "cowgirl-side-2"}}
+    verdict = validate(prompt, ROUTES)
+    assert not verdict.ok
+    assert list(verdict.node_errors) == ["5"]
+    assert verdict.node_errors["5"]["errors"][0]["type"] == "value_not_in_list"
+    assert verdict.node_errors["5"]["dependent_outputs"] == ["4"]
+
+    # A missing input or a bad type behind it, too.
+    prompt = video(["3", 0])
+    del prompt["2"]["inputs"]["seed"]
+    assert validate(prompt, ROUTES).node_errors["2"]["errors"][0]["type"] == \
+        "required_input_missing"
+    prompt = video(["3", 0])
+    prompt["3"]["inputs"]["samples"] = ["1", 0]
+    assert validate(prompt, ROUTES).node_errors["3"]["errors"][0]["type"] == \
+        "return_type_mismatch"
+
+
+def test_a_link_raising_inside_a_node_left_to_the_server_lands_on_it():
+    # Behind a judged node, the raise is put on the node left to the server.
+    prompt = copy.deepcopy(GOOD)
+    prompt["3"] = {"class_type": "Through", "inputs": {"images": ["99", 0], "format": "x"}}
+    verdict = validate(prompt, THROUGH)
+    assert not verdict.ok
+    err = verdict.node_errors["3"]["errors"][0]
+    assert err["type"] == "exception_during_inner_validation"
+    assert err["details"] == "'99'" and err["extra_info"]["exception_type"] == "KeyError"
+    assert err["extra_info"]["linked_node"] == ["3", 0]
+    # A bad link shape under a declared name is refused as the server words it.
+    prompt["3"]["inputs"]["images"] = ["2"]
+    err = validate(prompt, THROUGH).node_errors["3"]["errors"][0]
+    assert err["type"] == "bad_linked_input"
+    # A dynamic input's own links are reshaped by the server: not followed.
+    prompt["3"]["inputs"] = {"images": ["2", 0], "format": ["99", 0]}
+    assert validate(prompt, THROUGH).ok
