@@ -1,6 +1,7 @@
 # Spec: agents hand the card to a workflow server without knowing it
 
-Status: PROPOSED 2026-10-08, for review before anything is built.
+Status: APPROVED 2026-10-08: option A, peer-uid identity, the front takes the
+stack's old port and the stack moves to an unpublished one. Building.
 
 ## Problem
 
