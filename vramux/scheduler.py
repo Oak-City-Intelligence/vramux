@@ -31,6 +31,7 @@ flip can answer.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import statistics
 import time
@@ -179,6 +180,12 @@ def without_outputs(entry: Dict[str, Any], missing: List[Dict[str, Any]],
                    "outputs before the stack stopped; they are not served here",
     }]]
     return {**entry, "outputs": outputs, "status": status}
+
+
+def _excerpt(raw: bytes, most: int = 2048) -> str:
+    """The start of a body, as text, for an error message."""
+    text = raw[:most].decode("utf-8", "replace").strip()
+    return (text + " ...") if len(raw) > most else (text or "(empty body)")
 
 
 def error_of(entry: Dict[str, Any]) -> Optional[str]:
@@ -592,12 +599,31 @@ class Scheduler:
                 json=self._prompt_body(job, wf),
                 timeout=aiohttp.ClientTimeout(total=_PROMPT_TIMEOUT),
             ) as resp:
-                body = await resp.json(content_type=None)
+                raw = await resp.read()
                 status = resp.status
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            # No answer at all: the stack may be gone, or may have the prompt.
             if await self._adopt(base, job, wf):
                 return
             raise _Lost(f"POST /prompt failed: {exc}") from None
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        if status >= 400 and not (isinstance(body, dict) and body.get("error")):
+            # It answered, so it is there: an error page (a 500 from a graph
+            # that broke its validation) is this workflow's failure. Swapping
+            # the stack out and back to send the same graph again would fail
+            # the same way.
+            text = f"{spec.tag} answered {status} to /prompt: {_excerpt(raw)}"
+            self.store.mark_failed(job, wf, text)
+            log.warning("job %s workflow %d failed: %s", job.id, wf.index, text)
+            return
+        if body is None:
+            text = f"{spec.tag} answered {status} to /prompt with no JSON: {_excerpt(raw)}"
+            self.store.mark_failed(job, wf, text)
+            log.warning("job %s workflow %d failed: %s", job.id, wf.index, text)
+            return
         if status != 200 or not isinstance(body, dict) or not body.get("prompt_id"):
             # Refused at validation: the graph is wrong, and submitting it
             # again would be refused again.

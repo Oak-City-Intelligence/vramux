@@ -84,6 +84,12 @@ class FrontStack(FakeStack):
                 {"error": {"message": "Prompt outputs failed validation"},
                  "node_errors": {"3": "bad"}}, status=400,
             )
+        if n in getattr(self, "crash", ()):
+            # What the server's error middleware answers when /prompt raises.
+            return web.Response(status=500, text="500 Internal Server Error\n\n"
+                                "Server got itself in trouble")
+        if n in getattr(self, "garbled", ()):
+            return web.Response(status=200, text="queued, probably")
         pid = (None if getattr(self, "ignore_ids", False) else body.get("prompt_id")) or f"p{n}"
         self.order.append(("prompt", pid))
         self.extra[pid] = dict(body.get("extra_data") or {})
@@ -477,6 +483,31 @@ async def test_a_refused_prompt_lands_in_its_history_as_failed(rig, monkeypatch)
     entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
     assert entry["status"]["status_str"] == "error" and entry["status"]["completed"] is False
     assert "validation" in entry["status"]["messages"][0][1]["exception_message"]
+
+
+async def test_an_error_page_from_the_stack_fails_that_prompt_and_the_batch_runs_on(rig, monkeypatch,
+                                                                                 caplog):
+    r = await rig()
+    caplog.set_level(logging.INFO)
+    r.fake.crash, r.fake.garbled = {0}, {1}
+    pids = [(await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+            for _ in range(3)]
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    await until(lambda: all(j.terminal for j in r.store.all()))
+    # One flip each way, each prompt sent once: an answer is not a lost stack.
+    assert r.arbiter.events == [f"start:{LLM}", f"stop:{LLM}", f"start:{STACK}", f"stop:{STACK}"]
+    assert len(r.fake.bodies) == 3
+    assert "lost the stack" not in caplog.text
+    crashed, garbled, fine = (r.store.find_prompt(STACK, pid) for pid in pids)
+    assert crashed[1].error == (f"{STACK} answered 500 to /prompt: 500 Internal Server Error"
+                                "\n\nServer got itself in trouble")
+    assert garbled[1].error == f"{STACK} answered 200 to /prompt with no JSON: queued, probably"
+    assert crashed[1].attempts == garbled[1].attempts == 1
+    assert fine[1].state == DONE
+    entry = (await (await r.front.get(f"/history/{pids[0]}")).json())[pids[0]]
+    assert entry["status"]["status_str"] == "error" and entry["status"]["completed"] is False
+    assert "answered 500 to /prompt" in entry["status"]["messages"][0][1]["exception_message"]
 
 
 async def test_delete_and_interrupt_cancel_what_has_not_started(rig):
