@@ -86,6 +86,9 @@ class FrontStack(FakeStack):
         return web.json_response({"prompt_id": pid, "number": n, "node_errors": {}})
 
     async def view(self, request):
+        self.view_hits = getattr(self, "view_hits", 0) + 1
+        if request.query["filename"] in getattr(self, "broken_views", ()):
+            return web.Response(status=500)
         return web.Response(body=b"png:" + request.query["filename"].encode(),
                             content_type="image/png")
 
@@ -306,6 +309,43 @@ async def test_outputs_are_served_after_the_stack_stops(rig, monkeypatch, tmp_pa
     job = r.store.all()[0]
     r.standin.forget_job(job)
     assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 404
+
+
+async def test_an_output_that_cannot_be_copied_is_retried_then_not_claimed(rig, monkeypatch):
+    monkeypatch.setattr(standin_mod, "_COPY_RETRY_S", 0.01)
+    r = await rig()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    r.fake.broken_views = {f"{pid}.png"}
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    assert r.fake.view_hits == standin_mod._COPY_ATTEMPTS
+    [job] = r.store.all()
+    assert job.state == DONE, "the stack finished it; the render is not failed for a copy"
+    assert job.workflows[0].outputs == []
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["outputs"]["9"]["images"] == [], "an output vramux does not hold is not claimed"
+    name, detail = entry["status"]["messages"][-1]
+    assert name == "vramux_outputs_missing" and detail["files"][0]["filename"] == f"{pid}.png"
+    assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 404
+
+
+async def test_a_full_disk_does_not_fail_a_finished_render(rig, monkeypatch):
+    monkeypatch.setattr(standin_mod, "_COPY_RETRY_S", 0.01)
+
+    def full(_path):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(standin_mod, "_open_private", full)
+    r = await rig()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    [job] = r.store.all()
+    assert job.state == DONE and job.workflows[0].attempts == 1
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["status"]["status_str"] == "success"
+    assert entry["status"]["messages"][-1][0] == "vramux_outputs_missing"
+    assert list((r.standin.root).rglob("*.part")) == []
 
 
 async def test_history_survives_a_restart(rig, monkeypatch, tmp_path):

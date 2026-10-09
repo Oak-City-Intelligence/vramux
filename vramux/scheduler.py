@@ -152,6 +152,35 @@ def outputs_of(entry: Dict[str, Any], tag: str) -> List[Dict[str, Any]]:
     return rows
 
 
+def without_outputs(entry: Dict[str, Any], missing: List[Dict[str, Any]],
+                    prompt_id: Optional[str]) -> Dict[str, Any]:
+    """A history entry less the outputs vramux could not keep, with a status
+    message naming them, where a polling client already reads."""
+    gone = {(r["filename"], r["subfolder"], r["type"]) for r in missing}
+    outputs: Dict[str, Any] = {}
+    for node, out in (entry.get("outputs") or {}).items():
+        if not isinstance(out, dict):
+            outputs[node] = out
+            continue
+        kept = {}
+        for kind, items in out.items():
+            if isinstance(items, list):
+                items = [i for i in items if not (
+                    isinstance(i, dict) and (i.get("filename"), i.get("subfolder", ""),
+                                             i.get("type", "output")) in gone)]
+            kept[kind] = items
+        outputs[node] = kept
+    status = dict(entry.get("status") or {})
+    status["messages"] = list(status.get("messages") or []) + [["vramux_outputs_missing", {
+        "prompt_id": prompt_id,
+        "files": [{"filename": r["filename"], "subfolder": r["subfolder"], "type": r["type"]}
+                  for r in missing],
+        "message": "the workflow finished, but vramux could not keep a copy of these "
+                   "outputs before the stack stopped; they are not served here",
+    }]]
+    return {**entry, "outputs": outputs, "status": status}
+
+
 def error_of(entry: Dict[str, Any]) -> Optional[str]:
     """The failure a history entry records, or None if it succeeded."""
     status = entry.get("status") or {}
@@ -668,11 +697,18 @@ class Scheduler:
     async def _settle(self, spec: ModelSpec, base: str, job: Job, wf: Workflow,
                       entry: Dict) -> None:
         if spec.front_port is not None:
-            wf.history = {k: v for k, v in entry.items() if k != "prompt"}
             if self.standin is not None:
                 # Before the flip back: once the stack stops, vramux's copy is
-                # the only one a client can reach.
-                await self.standin.keep_outputs(spec, base, job, wf, entry)
+                # the only one a client can reach. What could not be kept is
+                # not claimed, and the history says so.
+                try:
+                    missing = await self.standin.keep_outputs(spec, base, job, wf, entry)
+                except Exception:
+                    log.exception("job %s workflow %d: keeping its outputs failed", job.id, wf.index)
+                    missing = outputs_of(entry, spec.tag)
+                if missing:
+                    entry = without_outputs(entry, missing, wf.front_id or wf.prompt_id)
+            wf.history = {k: v for k, v in entry.items() if k != "prompt"}
         error = error_of(entry)
         if error is not None:
             self.store.mark_failed(job, wf, error)

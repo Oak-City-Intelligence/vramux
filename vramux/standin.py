@@ -58,8 +58,19 @@ log = logging.getLogger("vramux.standin")
 # `/models` lists folders; each folder's own list is taken after it.
 SNAPSHOT_ROUTES = ("/system_stats", "/object_info", "/embeddings", "/extensions", "/models")
 
-# Per request to the stack while taking a snapshot or copying an output.
-_FETCH_TIMEOUT = 120.0
+# Per request to the stack: a stall of this long between bytes is an error.
+# No total — an output is as large as it is — so a slow, live transfer is
+# never cut off, and a dead one is.
+_SOCK_READ = 60.0
+
+
+def _stack_timeout(sock_read: float = _SOCK_READ) -> aiohttp.ClientTimeout:
+    return aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=sock_read)
+
+
+# Tries per output copy, and the wait between them.
+_COPY_ATTEMPTS = 3
+_COPY_RETRY_S = 2.0
 
 # Told to a client asking for something only a running stack can answer.
 RETRY_AFTER_S = 30
@@ -94,6 +105,14 @@ def _private_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(path, 0o700)
     return path
+
+
+def _open_private(path: Path):
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
+
+
+class _CopyFailed(Exception):
+    pass
 
 
 def _write_private(path: Path, data: bytes) -> None:
@@ -163,37 +182,73 @@ class StandIn:
             log.exception("%s: taking a snapshot failed", spec.tag)
 
     async def keep_outputs(self, spec: ModelSpec, base: str, job: Job, wf: Workflow,
-                           entry: Dict[str, Any]) -> None:
-        """Copy a finished prompt's outputs out through the stack's `/view`."""
+                           entry: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Copy a finished prompt's outputs out through the stack's `/view`.
+
+        Returns the output rows that could not be kept, after retries. Never
+        raises for a copy that failed — the stack finished the render, and a
+        full disk here must not turn it into a failed job.
+        """
         from .scheduler import outputs_of  # the scheduler imports nothing from here
 
         rows = outputs_of(entry, spec.tag)
         if not rows:
-            return
-        dest = self._dir(spec.tag, "outputs", _safe(job.id))
+            return []
+        try:
+            dest = self._dir(spec.tag, "outputs", _safe(job.id))
+        except OSError as exc:
+            log.error("%s: cannot keep outputs of job %s: %s", spec.tag, job.id, exc)
+            return rows
         index = self._read_index(dest)
-        session = self.session()
+        failed = []
         for n, row in enumerate(rows):
             name = f"{wf.index}-{n}"
-            try:
-                async with session.get(
-                    base + row["view"], timeout=aiohttp.ClientTimeout(total=_FETCH_TIMEOUT),
-                ) as resp:
-                    if resp.status != 200:
-                        log.warning("%s: could not copy %s (%d)", spec.tag, row["filename"], resp.status)
-                        continue
-                    data = await resp.read()
-                    ctype = resp.headers.get("Content-Type", "application/octet-stream")
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                log.warning("%s: could not copy %s: %s", spec.tag, row["filename"], exc)
+            for attempt in range(1, _COPY_ATTEMPTS + 1):
+                try:
+                    ctype = await self._copy(base + row["view"], dest / name)
+                    break
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError, _CopyFailed) as exc:
+                    log.warning("%s: copying %s failed (attempt %d of %d): %s", spec.tag,
+                                row["filename"], attempt, _COPY_ATTEMPTS, exc)
+                    if attempt < _COPY_ATTEMPTS:
+                        await asyncio.sleep(_COPY_RETRY_S)
+            else:
+                failed.append(row)
                 continue
-            await asyncio.to_thread(_write_private, dest / name, data)
             index = [r for r in index if r["file"] != name]
             index.append({
                 "filename": row["filename"], "subfolder": row["subfolder"],
                 "type": row["type"], "file": name, "content_type": ctype,
             })
-        _write_private(dest / "index.json", json.dumps(index).encode())
+        try:
+            await asyncio.to_thread(_write_private, dest / "index.json", json.dumps(index).encode())
+        except OSError as exc:
+            log.error("%s: cannot record the outputs of job %s: %s", spec.tag, job.id, exc)
+            return rows
+        return failed
+
+    async def _copy(self, url: str, path: Path) -> str:
+        """Stream one file to disk, never whole in memory. Its content type."""
+        tmp = path.with_name(path.name + ".part")
+        try:
+            async with self.session().get(url, timeout=_stack_timeout()) as resp:
+                if resp.status != 200:
+                    raise _CopyFailed(f"the stack answered {resp.status}")
+                fh = await asyncio.to_thread(_open_private, tmp)
+                try:
+                    async for chunk in resp.content.iter_chunked(1 << 20):
+                        await asyncio.to_thread(fh.write, chunk)
+                finally:
+                    await asyncio.to_thread(fh.close)
+                ctype = resp.headers.get("Content-Type", "application/octet-stream")
+            await asyncio.to_thread(os.replace, tmp, path)
+            return ctype
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     def forget_job(self, job: Job) -> None:
         shutil.rmtree(self.root / _safe(job.model) / "outputs" / _safe(job.id), ignore_errors=True)
@@ -240,7 +295,7 @@ class StandIn:
     async def _get_json(self, url: str) -> Any:
         try:
             async with self.session().get(
-                url, timeout=aiohttp.ClientTimeout(total=_FETCH_TIMEOUT),
+                url, timeout=_stack_timeout(),
             ) as resp:
                 if resp.status != 200:
                     return None
@@ -293,7 +348,7 @@ class StandIn:
             form.add_field(key, value)
         async with self.session().post(
             f"{base}/upload/{meta['kind']}", data=form,
-            timeout=aiohttp.ClientTimeout(total=_FETCH_TIMEOUT),
+            timeout=_stack_timeout(),
         ) as resp:
             return resp.status, await resp.read(), resp.headers.get("Content-Type", "application/json")
 
