@@ -7,9 +7,12 @@ while the stack is stopped and turns POST /prompt into one flip (swap in,
 snapshot, replay uploads, render, evict, flip back) with the log lines vramux
 writes, and an allow list keyed on a header in place of the socket's uid.
 
-Scenarios: a shared stack, a private one run as its tenant with an intruder
-refused, and two broken fakes (a double flip, a private tag leaked to the
-intruder) that the proof must fail.
+Scenarios: a shared stack; a private one run as its tenant with an intruder
+answered as if the tag did not exist; a private one that has never run (no
+snapshot yet) with the intruder's connections to the front rejected, as a
+host firewall does; and broken fakes the proof must fail (a double flip, a
+private tag listed to the intruder, an intruder answer that differs from the
+answer for a missing tag, a 503 from a front that has a snapshot).
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -29,10 +33,16 @@ CHAT, STACK = "chat:small", "imagestack:1"
 
 
 class Fake:
-    def __init__(self, log_path: str, private=None, double_flip=False, leak=False):
+    def __init__(self, log_path: str, private=None, double_flip=False, leak=False,
+                 leak_answer=False, cold=None, firewall=()):
         self.log_path = log_path
         self.private = set(private) if private else None
-        self.double_flip, self.leak = double_flip, leak
+        self.double_flip, self.leak, self.leak_answer = double_flip, leak, leak_answer
+        # cold: "fresh" = never ran, no snapshot, 503 until the first render;
+        # "lying" = has a snapshot and answers 503 all the same.
+        self.cold = cold
+        self.snap = None if cold == "fresh" else time.time()
+        self.firewall = set(firewall)
         self.residents: list = []
         self.lock = threading.Lock()
         self.uploads: list = []
@@ -51,6 +61,9 @@ class Fake:
     def visible(self, user: str, tag: str) -> bool:
         return tag != STACK or self.allowed(user) or self.leak
 
+    def known(self, user: str, tag: str) -> bool:
+        return tag == CHAT or (tag == STACK and self.allowed(user))
+
     def render(self, pid: str) -> None:
         for flip in range(2 if self.double_flip else 1):
             time.sleep(1.0)
@@ -58,6 +71,7 @@ class Fake:
                 self.log(f"swapping model: {CHAT} -> {STACK}")
             self.residents = [STACK]
             self.log(f"{STACK}: snapshot taken (5 route(s))")
+            self.snap = time.time()
             if flip == 0:
                 for name in self.uploads:
                     self.log(f"{STACK}: upload {name} replayed")
@@ -82,10 +96,12 @@ def _handler(fake: Fake, role: str):
         def log_message(self, *a):
             pass
 
-        def send(self, status, body, ctype="application/json"):
+        def send(self, status, body, ctype="application/json", headers=None):
             raw = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", ctype)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -110,6 +126,18 @@ def _handler(fake: Fake, role: str):
         def refuse(self):
             self.send(404, {"error": f"model '{STACK}' not found"})
 
+        def missing(self, path, named):
+            """What anybody gets for a tag that does not exist."""
+            if fake.leak_answer and named == STACK and path == "/gpu/jobs":
+                return self.send(404, {"error": f"model '{named}' not found"})
+            if fake.leak and named == STACK and path == "/gpu/evict":
+                return self.send(404, {"error": "not resident"})
+            if path == "/gpu/jobs":
+                return self.send(400, {"error": f"model '{named}' not found"})
+            if path == "/gpu/jobs/window":
+                return self.send(400, {"error": f"model '{named}' is not a model that takes jobs"})
+            return self.send(404, {"error": f"model '{named}' not found"})
+
         def front(self, user, method, path, raw):
             if not fake.allowed(user):
                 return self.refuse()
@@ -131,7 +159,17 @@ def _handler(fake: Fake, role: str):
                 return self.send(200, {pid: fake.history[pid]} if pid in fake.history else {})
             if path == "/view":
                 return self.send(200, fake.png, "image/png")
-            if path in ("/system_stats", "/queue", "/object_info", "/models", "/history"):
+            stopped = STACK not in fake.residents
+            if path == "/system_stats":
+                own = {"stack": "stopped", "snapshot_age_s":
+                       round(time.time() - fake.snap) if fake.snap else None}
+                return self.send(200, {"system": {}, "devices": []}
+                                 | ({"vramux": own} if stopped else {}))
+            if path in ("/object_info", "/models") and stopped and fake.cold \
+                    and (fake.snap is None or fake.cold == "lying"):
+                return self.send(503, {"error": "stopped", "retry_after_s": 5},
+                                 headers={"Retry-After": "5"})
+            if path in ("/queue", "/object_info", "/models", "/history"):
                 return self.send(200, {})
             return self.send(503, {"error": "stack stopped"})
 
@@ -145,16 +183,23 @@ def _handler(fake: Fake, role: str):
                 return self.send(200, {"models": [{"name": t} for t in (CHAT, STACK)
                                                   if fake.visible(user, t)]})
             if path.startswith("/m/"):
-                return self.send(200, {}) if fake.allowed(user) else self.refuse()
+                tag = path.split("/")[2]
+                return self.send(200, {}) if fake.known(user, tag) else self.missing(path, tag)
             if path == "/gpu/jobs" and method == "GET":
                 return self.send(200, {"jobs": [j for j in fake.jobs
                                                 if fake.visible(user, j["model"])]})
+            if path.startswith("/gpu/jobs/") and method == "GET":
+                jid = path[len("/gpu/jobs/"):]
+                job = next((j for j in fake.jobs if j["id"] == jid
+                            and fake.known(user, j["model"])), None)
+                return self.send(200, job) if job else \
+                    self.send(404, {"error": f"job '{jid}' not found"})
+            if named is not None and not fake.known(user, named):
+                return self.missing(path, named)
             if path.startswith("/gpu/jobs"):
-                return self.send(202, {}) if fake.allowed(user) else self.refuse()
+                return self.send(202, {})
             if named == STACK:
-                if path == "/gpu/evict" and fake.leak:
-                    return self.send(404, {"error": "not resident"})
-                return self.send(409, {}) if fake.allowed(user) else self.refuse()
+                return self.send(409, {})
             if path in ("/api/chat", "/api/generate"):
                 while STACK in fake.residents:  # parked behind the render
                     time.sleep(0.1)
@@ -171,23 +216,45 @@ def serve(fake: Fake, role: str) -> str:
     return f"http://127.0.0.1:{srv.server_address[1]}"
 
 
+def firewalled(tmp: str, users, keep: list) -> str:
+    """A sudo stand-in that points the listed users' --front at a port that
+    rejects every connection (bound, never listening), as a host firewall's
+    reject rule does for them; anybody else reaches the real front."""
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    keep.append(closed)
+    wrapper = os.path.join(tmp, "as-user.sh")
+    with open(wrapper, "w") as fh:
+        fh.write('u="$1"; shift\nexport STANDIN_PROOF_FAKE_USER="$u"\n'
+                 f'case " {' '.join(users)} " in *" $u "*) exec "$@" --front '
+                 f'http://127.0.0.1:{closed.getsockname()[1]} ;; esac\nexec "$@"\n')
+    return f"sh {wrapper} {{user}}"
+
+
 def run_case(script: str, name: str, expect_pass: bool, fake_kw: dict, extra: list) -> bool:
     tmp = tempfile.mkdtemp(prefix="standin-fake-")
     log = os.path.join(tmp, "vramux.log")
     open(log, "w").close()
     fake = Fake(log, **fake_kw)
     vramux, front = serve(fake, "vramux"), serve(fake, "front")
+    keep: list = []
+    sudo = firewalled(tmp, fake.firewall, keep) if fake.firewall \
+        else "env STANDIN_PROOF_FAKE_USER={user}"
     cmd = [sys.executable, "-I", script, "--vramux", vramux, "--front", front,
            "--stack-tag", STACK, "--chat-model", CHAT, "--timeout", "30",
            "--polls", "6", "--poll-interval", "0.05", "--settle", "2.5",
-           "--sudo-cmd", "env STANDIN_PROOF_FAKE_USER={user}",
+           "--sudo-cmd", sudo,
            "--log-cmd", f"awk -v s={{since}} -v u={{until}} '$1>=s && $1<=u' {log}"] + extra
     print(f"\n######## selftest case: {name} (expect {'PASS' if expect_pass else 'FAIL'})",
           flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    for sock in keep:
+        sock.close()
     lines = proc.stdout.strip().splitlines()
     for line in lines:
-        if "FAIL" in line or line.startswith("==") or "PROOF" in line or "events:" in line:
+        if "FAIL" in line or line.startswith("==") or "PROOF" in line or "events:" in line \
+                or "connection refused:" in line \
+                or "no snapshot yet" in line:
             print("   | " + line)
     last = lines[-1] if lines else proc.stderr.strip()[-300:]
     ok = (proc.returncode == 0 and last == "PROOF PASSED") if expect_pass else \
@@ -201,11 +268,18 @@ def run_case(script: str, name: str, expect_pass: bool, fake_kw: dict, extra: li
 def selftest(script: str) -> int:
     cases = [
         ("shared stack", True, {}, []),
-        ("private stack as tenant, intruder refused", True,
+        ("private stack as tenant, intruder answered as for a missing tag", True,
          {"private": ["tenant"]}, ["--as", "tenant", "--as-other", "intruder"]),
+        ("private stack never run, intruder firewalled off the front", True,
+         {"private": ["tenant"], "cold": "fresh", "firewall": ["intruder"]},
+         ["--as", "tenant", "--as-other", "intruder"]),
         ("broken: the stack flips twice", False, {"double_flip": True}, []),
         ("broken: private tag leaked to the intruder", False,
          {"private": ["tenant"], "leak": True}, ["--as", "tenant", "--as-other", "intruder"]),
+        ("broken: the intruder's answer differs from a missing tag's", False,
+         {"private": ["tenant"], "leak_answer": True},
+         ["--as", "tenant", "--as-other", "intruder"]),
+        ("broken: 503 from a front that has a snapshot", False, {"cold": "lying"}, []),
     ]
     results = [run_case(script, *case) for case in cases]
     good = sum(results)

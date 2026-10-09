@@ -13,7 +13,13 @@ of its own beyond a small chat model it calls between steps
   3. reads vramux's log for the run: exactly one swap to the stack and one
      back
   4. (--as-other USER) as another local user, every route that names the
-     entry is refused or leaves it out
+     entry is refused or leaves it out. Refused means the connection is
+     turned away, a 403, or (on vramux's routes) exactly the answer the same
+     request gets for a name that does not exist
+
+A stack that has never run has no snapshot: until it first does, its front
+answers the snapshot's routes with a 503 and Retry-After, and phase 1 counts
+those as answered when /system_stats says so.
 
 `--as USER` runs phases 1-2 as that user (the entry's tenant) through
 `sudo -n -u USER`; the log is still read by the caller. Stdlib only.
@@ -80,9 +86,9 @@ def phase(title: str) -> None:
 
 # ---- http -----------------------------------------------------------------------
 
-def http(method: str, url: str, body=None, *, timeout: float = 30.0,
-         ctype: str = "application/json"):
-    """(status, bytes) or (None, error text) on a connection failure."""
+def request(method: str, url: str, body=None, *, timeout: float = 30.0,
+            ctype: str = "application/json"):
+    """(status, bytes, headers), or (None, error text, {}) on a connection failure."""
     data = None
     if body is not None:
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -93,11 +99,28 @@ def http(method: str, url: str, body=None, *, timeout: float = 30.0,
         req.add_header("X-Fake-User", _FAKE_USER)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read()
+            return resp.status, resp.read(), dict(resp.headers)
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+        return exc.code, exc.read(), dict(exc.headers or {})
     except Exception as exc:  # refused, reset, timed out
-        return None, str(exc).encode()
+        return None, str(exc).encode(), {}
+
+
+def http(method: str, url: str, body=None, *, timeout: float = 30.0,
+         ctype: str = "application/json"):
+    """(status, bytes) or (None, error text) on a connection failure."""
+    status, raw, _headers = request(method, url, body, timeout=timeout, ctype=ctype)
+    return status, raw
+
+
+def conn_refused(status, raw: bytes) -> bool:
+    """The connection itself was turned away (a firewall's reject, a reset):
+    the strongest refusal there is. A timeout is not one."""
+    if status is not None:
+        return False
+    text = raw.decode(errors="replace").lower()
+    return any(s in text for s in ("connection refused", "connection reset",
+                                   "errno 111", "errno 104"))
 
 
 def jbody(raw: bytes):
@@ -182,6 +205,23 @@ def multipart(field: str, filename: str, data: bytes, extra: dict):
 
 # ---- phases 1 and 2 (run as the tenant under --as) --------------------------------
 
+def _header(headers: dict, name: str):
+    for k, v in (headers or {}).items():
+        if k.lower() == name.lower():
+            return v
+    return None
+
+
+def no_snapshot_yet(front: str) -> bool:
+    """The stopped stack has never been seen running: the front's
+    /system_stats carries vramux's own key with no snapshot age. Until the
+    stack first runs, the routes a snapshot would answer are a 503."""
+    status, raw = http("GET", f"{front}/system_stats", timeout=30)
+    stats = jbody(raw) if status == 200 else None
+    own = stats.get("vramux") if isinstance(stats, dict) else None
+    return isinstance(own, dict) and own.get("snapshot_age_s") is None
+
+
 def phase1(args, c: Checks, out: dict) -> None:
     phase(f"phase 1: {args.stack_tag} stopped, the front polled")
     status, secs, raw = chat(args, "Say ok.")
@@ -192,15 +232,21 @@ def phase1(args, c: Checks, out: dict) -> None:
     res = res or []
     c.check(args.chat_model in res, "chat model resident before polling", f"residents {res}")
     c.check(args.stack_tag not in res, "stack not resident before polling", f"residents {res}")
-    bad, total = [], 0
+    bad, cold, total = [], [], 0
     for i in range(args.polls):
         route = READ_ROUTES[i % len(READ_ROUTES)]
-        status, raw = http("GET", f"{args.front}{route}", timeout=30)
+        status, raw, headers = request("GET", f"{args.front}{route}", timeout=30)
         total += 1
-        if status != 200:
+        if status == 503 and _header(headers, "Retry-After") is not None \
+                and no_snapshot_yet(args.front):
+            cold.append(route)
+        elif status != 200:
             bad.append(f"{route}={status if status is not None else raw.decode()[:60]}")
         time.sleep(args.poll_interval)
-    c.check(not bad, f"{total} polls of the front answered 200", "; ".join(bad[:6]))
+    note = "; ".join(bad[:6])
+    if cold and not bad:
+        note = f"no snapshot yet: {len(cold)} answered 503 ({', '.join(sorted(set(cold)))})"
+    c.check(not bad, f"{total} polls of the front answered 200", note)
     res = gpu_residents(args.vramux) or []
     c.check(args.chat_model in res, "chat model still resident after polling", f"residents {res}")
     c.check(args.stack_tag not in res, "stack still not resident after polling",
@@ -378,38 +424,73 @@ def phase3(args, c: Checks, out: dict) -> None:
 
 # ---- phase 4: another user --------------------------------------------------------
 
+def _swap(value, secret: str, decoy: str):
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return value.replace(secret.encode(), decoy.encode())
+    return json.loads(json.dumps(value).replace(secret, decoy))
+
+
 def probe_refusals(args, c: Checks) -> None:
     """Run as a user outside the entry's allow_uids."""
     tag, v, f = args.stack_tag, args.vramux, args.front
+    missing = f"standin-proof-missing-{uuid.uuid4().hex[:8]}:1"
     wf = {"1": {"class_type": "EmptyLatentImage",
                 "inputs": {"width": 64, "height": 64, "batch_size": 1}}}
 
-    # A stranger is answered as if the entry did not exist (404), or with a
-    # 403 on the few routes a private entry refuses everybody.
-    def refused(what, method, url, body=None, ok=(403, 404)):
+    def show(status, raw):
+        return f"{status} {raw[:100]!r}"
+
+    # The front is the entry's own port: nothing to compare against, so a
+    # stranger is turned away at the socket, or with a 403 or 404.
+    def front(what, method, url, body=None, ctype="application/json"):
+        status, raw = http(method, url, body, timeout=30, ctype=ctype)
+        ok = conn_refused(status, raw) or status in (403, 404)
+        c.check(ok, f"{what} refused",
+                ("connection refused: " if conn_refused(status, raw) else "") + show(status, raw))
+
+    # On vramux's own routes a stranger gets exactly what anybody gets for a
+    # name that does not exist (same status, same body, the name swapped),
+    # or is turned away at the socket, or gets a 403.
+    def refused(what, method, url, body=None, secret=tag, decoy=missing):
         status, raw = http(method, url, body, timeout=30)
-        c.check(status in ok, f"{what} refused", f"{status} {raw[:100]!r}")
+        d_status, d_raw = http(method, url.replace(secret, decoy), _swap(body, secret, decoy),
+                               timeout=30)
+        same = status is not None and status == d_status \
+            and _swap(raw, secret, decoy) == d_raw
+        if conn_refused(status, raw):
+            how = "connection refused"
+        elif status == 403:
+            how = "403"
+        elif same:
+            how = "same as missing"
+        else:
+            how = "differs from missing"
+        c.check(how != "differs from missing", f"{what} refused",
+                f"{how}: {show(status, raw)}; {decoy}: {show(d_status, d_raw)}")
 
     for route in READ_ROUTES + ("/history/x", "/view?filename=x.png&type=output"):
-        refused(f"front GET {route}", "GET", f"{f}{route}")
-    refused("front POST /prompt", "POST", f"{f}/prompt", {"prompt": wf})
+        front(f"front GET {route}", "GET", f"{f}{route}")
+    front("front POST /prompt", "POST", f"{f}/prompt", {"prompt": wf})
     body, ctype = multipart("image", "intruder.png", tiny_png(), {"overwrite": "true"})
-    status, raw = http("POST", f"{f}/upload/image", body, ctype=ctype, timeout=30)
-    c.check(status in (403, 404), "front POST /upload/image refused", f"{status} {raw[:100]!r}")
+    front("front POST /upload/image", "POST", f"{f}/upload/image", body, ctype=ctype)
     refused(f"GET /m/{tag}/system_stats", "GET", f"{v}/m/{tag}/system_stats")
     refused(f"POST /m/{tag}/prompt", "POST", f"{v}/m/{tag}/prompt", {"prompt": wf})
     refused(f"/api/generate {{model: {tag}}} (load)", "POST", f"{v}/api/generate",
             {"model": tag})
     refused(f"/api/chat {{model: {tag}}}", "POST", f"{v}/api/chat",
             {"model": tag, "messages": []})
-    refused(f"/api/show {tag}", "POST", f"{v}/api/show", {"model": tag}, ok=(403, 404))
+    refused(f"/api/show {tag}", "POST", f"{v}/api/show", {"model": tag})
     refused(f"/gpu/evict {tag}", "POST", f"{v}/gpu/evict", {"tag": tag})
     refused(f"/gpu/jobs submit for {tag}", "POST", f"{v}/gpu/jobs", {"model": tag, "workflow": wf})
     refused(f"/gpu/jobs/window on {tag}", "POST", f"{v}/gpu/jobs/window",
             {"model": tag, "jobs": 1})
     if args.job_id:
+        decoy = uuid.uuid4().hex[:len(args.job_id)] if len(args.job_id) <= 32 \
+            else f"missing-{uuid.uuid4().hex}"
         refused(f"/gpu/jobs/{args.job_id} (the tenant's job)", "GET",
-                f"{v}/gpu/jobs/{args.job_id}", ok=(403, 404))
+                f"{v}/gpu/jobs/{args.job_id}", secret=args.job_id, decoy=decoy)
     for route in ("/gpu/jobs", "/api/tags", "/v1/models", "/api/ps", "/gpu/state"):
         status, raw = http("GET", f"{v}{route}", timeout=30)
         hidden = status in (403, 404, 503) or tag.encode() not in raw
