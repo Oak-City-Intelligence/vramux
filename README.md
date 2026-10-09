@@ -484,6 +484,17 @@ curl -s localhost:11434/api/chat -d '{
   "messages":[{"role":"user","content":"hi"}]}'
 ```
 
+`tools/standin_proof.py` proves a fronted stack end to end in a few minutes:
+polls while it is stopped, uploads, submits, renders and views through the
+front, and counts one swap in and one back in the log. It moves the card, so
+run it when a render is welcome. `--as USER` runs it as a private entry's
+tenant, `--as-other USER` checks a user outside `allow_uids` is refused on
+every route, and `--selftest` runs it against a local fake.
+
+```bash
+python3 tools/standin_proof.py --front http://127.0.0.1:8188 --stack-tag imagestack:1
+```
+
 ## Where it is going
 
 `DESIGN.md` and `ROADMAP.md` describe the actual destination: a VRAM broker
