@@ -7,6 +7,7 @@ HTTP API there, exactly as the server documents it:
 - `POST /prompt` with `{"prompt": <workflow>}`: answers `{prompt_id, number, node_errors}` at once.
   The workflow may be API format or a saved workflow exactly as the editor saved it
 - `POST /workflow/convert` with a saved workflow: answers `{"prompt": <API format>}`, queues nothing
+- Mistakes (a model not installed, a missing input, a broken link) come back at once from `/prompt` as the server's own 400 with `node_errors`; nothing is queued
 - `GET /history/{prompt_id}`: empty `{}` until the prompt finishes
 - `GET /view?filename=...&subfolder=...&type=output`: the finished file
 - `POST /upload/image` (multipart, field `image`): an input image
