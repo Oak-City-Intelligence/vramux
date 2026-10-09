@@ -210,6 +210,11 @@ def phase1(args, c: Checks, out: dict) -> None:
 
 def phase2(args, c: Checks, out: dict) -> None:
     phase("phase 2: upload, prompt, think, poll, view")
+    # Phase 1's log window runs past its last poll; a swap this phase causes
+    # must not land inside it.
+    wait = out.get("p1_end", 0) - time.time()
+    if wait > 0:
+        time.sleep(wait)
     out["p2_start"] = time.time()
     name = f"standin-proof-{uuid.uuid4().hex[:8]}.png"
     body, ctype = multipart("image", name, tiny_png(), {"overwrite": "true", "type": "input"})
