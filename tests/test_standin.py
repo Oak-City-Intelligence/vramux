@@ -47,7 +47,7 @@ class FrontStack(FakeStack):
         app.router.add_get("/object_info", self.json({"KSampler": {"name": "KSampler"},
                                                       "SaveImage": {"name": "SaveImage"}}))
         app.router.add_get("/embeddings", self.json(["emb-a"]))
-        app.router.add_get("/extensions", self.json(["/extensions/core/x.js"]))
+        app.router.add_get("/extensions", self.extensions)
         app.router.add_get("/models", self.json(["checkpoints", "loras"]))
         app.router.add_get("/models/checkpoints", self.json(["sd.safetensors"]))
         app.router.add_get("/models/loras", self.json(["a.safetensors"]))
@@ -57,6 +57,11 @@ class FrontStack(FakeStack):
         app.router.add_post("/interrupt", self.record)
         app.router.add_get("/ws", self.ws)
         return app
+
+    async def extensions(self, _request):
+        if getattr(self, "snapshot_gate", None) is not None:
+            await self.snapshot_gate.wait()
+        return web.json_response(["/extensions/core/x.js"])
 
     @staticmethod
     def json(body):
@@ -93,6 +98,8 @@ class FrontStack(FakeStack):
                             content_type="image/png")
 
     async def upload(self, request):
+        if getattr(self, "upload_gate", None) is not None:
+            await self.upload_gate.wait()
         form = await request.post()
         image = form["image"]
         self.uploads[image.filename] = image.file.read()
@@ -563,3 +570,33 @@ async def test_a_prompt_its_client_deletes_from_the_stacks_queue_is_not_resubmit
     assert len(r.fake.bodies) == 1, "withdrawn, not dropped: never submitted again"
     [job] = r.store.all()
     assert job.state == CANCELLED
+
+
+async def test_a_slow_snapshot_does_not_hold_the_first_prompt_or_the_flip_back(rig, monkeypatch):
+    monkeypatch.setattr(standin_mod, "SNAPSHOT_GRACE", 0.1)
+    r = await rig()
+    r.fake.snapshot_gate = asyncio.Event()        # /extensions never answers
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    assert len(r.fake.bodies) == 1
+    # What answered before it was cut short is kept.
+    snap = r.standin.snapshot(STACK)
+    assert "/system_stats" in snap["routes"] and "/extensions" not in snap["routes"]
+    r.fake.snapshot_gate.set()
+
+
+async def test_a_slow_upload_replay_is_bounded(rig, monkeypatch):
+    monkeypatch.setattr(standin_mod, "UPLOAD_BOUND", 0.1)
+    r = await rig()
+    form = aiohttp.FormData()
+    form.add_field("image", b"PNG", filename="in.png", content_type="image/png")
+    await r.front.post("/upload/image", data=form)
+    r.fake.upload_gate = asyncio.Event()           # the stack never takes it
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    assert len(r.fake.bodies) == 1, "the prompt went ahead"
+    assert [m["filename"] for _p, m in r.standin.held_uploads(STACK)] == ["in.png"], \
+        "still held for the next flip"
+    r.fake.upload_gate.set()

@@ -68,6 +68,16 @@ def _stack_timeout(sock_read: float = _SOCK_READ) -> aiohttp.ClientTimeout:
     return aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=sock_read)
 
 
+# The most a flip waits, under the render hold and before its first prompt,
+# for held uploads to reach the stack. A chat request parked behind the hold
+# is waiting through it.
+UPLOAD_BOUND = 30.0
+
+# How long a snapshot still being taken when the batch ends may finish
+# before the stack is stopped under it. The snapshot runs beside the batch,
+# never ahead of it.
+SNAPSHOT_GRACE = 5.0
+
 # Tries per output copy, and the wait between them.
 _COPY_ATTEMPTS = 3
 _COPY_RETRY_S = 2.0
@@ -141,6 +151,7 @@ class StandIn:
         self.store = store
         self._snapshots: Dict[str, Optional[dict]] = {}
         self._session: Optional[aiohttp.ClientSession] = None
+        self._snapshotting: Dict[str, asyncio.Task] = {}
         store.on_drop.append(self.forget_job)
         self._sweep()
 
@@ -170,14 +181,36 @@ class StandIn:
     # ---- the scheduler's side -------------------------------------------------
 
     async def stack_up(self, spec: ModelSpec, base: str) -> None:
-        """The stack has just come up for a render. Never raises: a snapshot
-        or an upload that fails is logged, and the render goes ahead."""
+        """The stack has just come up for a render. Held uploads go first,
+        bounded by `UPLOAD_BOUND`; the snapshot is taken beside the batch.
+        Never raises: what fails is logged, and the render goes ahead."""
         try:
-            await self._replay_uploads(spec, base)
+            await asyncio.wait_for(self._replay_uploads(spec, base), timeout=UPLOAD_BOUND)
+        except asyncio.TimeoutError:
+            log.warning("%s: held uploads not all replayed within %.0fs; the rest wait for "
+                        "the next flip", spec.tag, UPLOAD_BOUND)
         except Exception:
             log.exception("%s: replaying held uploads failed", spec.tag)
+        self._snapshotting[spec.tag] = asyncio.create_task(self._snapshot_quietly(spec, base))
+
+    async def stack_down(self, spec: ModelSpec) -> None:
+        """The batch is over: give a snapshot in progress `SNAPSHOT_GRACE`,
+        then stop waiting for it. What it got by then is kept."""
+        task = self._snapshotting.pop(spec.tag, None)
+        if task is None or task.done():
+            return
+        done, _ = await asyncio.wait({task}, timeout=SNAPSHOT_GRACE)
+        if not done:
+            log.info("%s: snapshot not finished when the batch ended; keeping what it got",
+                     spec.tag)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _snapshot_quietly(self, spec: ModelSpec, base: str) -> None:
         try:
             await self._take_snapshot(spec, base)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception("%s: taking a snapshot failed", spec.tag)
 
@@ -271,25 +304,33 @@ class StandIn:
 
     async def _take_snapshot(self, spec: ModelSpec, base: str) -> None:
         routes: Dict[str, Any] = {}
-        for route in SNAPSHOT_ROUTES:
-            body = await self._get_json(base + route)
-            if body is not None:
-                routes[route] = body
-        folders = routes.get("/models")
-        if isinstance(folders, list):
-            for folder in folders:
-                if isinstance(folder, str) and _plain_name(folder):
-                    body = await self._get_json(f"{base}/models/{folder}")
-                    if body is not None:
-                        routes[f"/models/{folder}"] = body
+        try:
+            for route in SNAPSHOT_ROUTES:
+                body = await self._get_json(base + route)
+                if body is not None:
+                    routes[route] = body
+            folders = routes.get("/models")
+            if isinstance(folders, list):
+                for folder in folders:
+                    if isinstance(folder, str) and _plain_name(folder):
+                        body = await self._get_json(f"{base}/models/{folder}")
+                        if body is not None:
+                            routes[f"/models/{folder}"] = body
+        finally:
+            # Cut short or not, what answered is kept.
+            self._keep_snapshot(spec, routes)
+
+    def _keep_snapshot(self, spec: ModelSpec, routes: Dict[str, Any]) -> None:
         if not routes:
             return
         previous = self.snapshot(spec.tag) or {"routes": {}}
         # A route that did not answer this time keeps its last answer.
         snap = {"taken": time.time(), "routes": {**previous["routes"], **routes}}
         self._snapshots[spec.tag] = snap
-        path = self._dir(spec.tag) / "snapshot.json"
-        await asyncio.to_thread(_write_private, path, json.dumps(snap).encode())
+        try:
+            _write_private(self._dir(spec.tag) / "snapshot.json", json.dumps(snap).encode())
+        except OSError as exc:
+            log.warning("%s: snapshot not written: %s", spec.tag, exc)
         log.info("%s: snapshot taken (%d route(s))", spec.tag, len(routes))
 
     async def _get_json(self, url: str) -> Any:

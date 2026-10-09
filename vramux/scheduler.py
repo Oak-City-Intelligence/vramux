@@ -415,8 +415,8 @@ class Scheduler:
         reason = "drained"
         try:
             if spec.front_port is not None and self.standin is not None:
-                # Before any prompt: the uploads its prompts may name, and a
-                # fresh look at what the stack has installed.
+                # Before any prompt, bounded: the uploads its prompts may
+                # name. Beside the batch: a fresh look at what it has installed.
                 await self.standin.stack_up(spec, self.arbiter.upstream_for(spec.tag))
             reason = await self._drain(spec, batch)
         except _Lost as exc:
@@ -428,6 +428,11 @@ class Scheduler:
             self._owed, self._owed_logged = self.arbiter.parked_tokens, False
             self.arbiter.release(spec.tag, scheduled=True)
             if spec.front_port is not None:
+                if self.standin is not None:
+                    try:
+                        await self.standin.stack_down(spec)
+                    except Exception:
+                        log.exception("%s: ending the snapshot failed", spec.tag)
                 # A fronted stack runs only while work is queued for it. Under
                 # the hold, so the requests parked behind it find an empty card
                 # rather than racing the stop for it.
