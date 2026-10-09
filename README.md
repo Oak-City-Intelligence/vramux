@@ -154,7 +154,12 @@ not defended.
     `queue` and `history[/{id}]` from the job store, in the server's shapes;
     `view` from vramux's copy of each finished prompt's outputs, fetched
     before the flip back; `upload/image` and `upload/mask` held and replayed
-    to the stack on the next flip, before any prompt runs. `/ws` stays open
+    to the stack on the next flip, before any prompt runs (for at most 30 s;
+    the snapshot is taken beside the batch, never ahead of it). A held
+    upload no flip has come for in a day is dropped, and past 1 GiB held a
+    new one is refused with 413. An output vramux could not copy is left out
+    of the history entry, and a `vramux_outputs_missing` status message
+    names it. `/ws` stays open
     and reports the queue. Any other route is 503 with `Retry-After`
   - `POST /prompt`, either way, queues a render job and answers
     `{prompt_id, number, node_errors}` at once. The id is minted by vramux, or
