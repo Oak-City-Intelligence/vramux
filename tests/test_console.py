@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -505,3 +506,36 @@ def test_a_request_parked_behind_a_render_says_so():
         "behind": "render jobs on stack:1", "parked": 3}), width=120, now=NOON))
     assert "llm:27b (+2) queued behind render jobs on stack:1 — 40.0s" in drawn
     assert "of None" not in drawn
+
+
+def test_a_resident_held_for_a_render_reads_as_rendering_not_idle():
+    held = state(resident_detail=[
+        {"tag": "comfy:0.37", "port": 8188, "inflight": 1, "cost_mb": 9000,
+         "last_use": "2026-08-07T11:44:00+00:00", "rendering": True,
+         "render_since": "2026-08-07T11:44:00+00:00"},
+        {"tag": "b:12b", "port": 18081, "inflight": 0, "cost_mb": None,
+         "last_use": "2026-08-07T11:44:00+00:00"},
+    ])
+    drawn = text(render(held, width=100, now=NOON))
+    row = next(line for line in drawn.splitlines() if "comfy:0.37" in line)
+    assert row.rstrip().endswith("render 16m"), row
+    idle = next(line for line in drawn.splitlines() if "b:12b" in line)
+    assert idle.rstrip().endswith(" 16m") and "render" not in idle
+
+
+def test_the_router_says_which_resident_the_scheduler_holds():
+    from vramux.router import _resident_detail
+
+    def resident(tag, scheduled):
+        return SimpleNamespace(
+            tag=tag, port=None, inflight=1 if scheduled else 0, scheduled=scheduled,
+            scheduled_since=time.monotonic() - 960 if scheduled else None,
+            last_use=time.monotonic() - 960, last_active=time.monotonic(),
+            spec=SimpleNamespace(server_bin=None, tag=tag))
+
+    arbiter = SimpleNamespace(residents=[resident("comfy:0.37", True), resident("b:12b", False)])
+    rows = {r["tag"]: r for r in _resident_detail(arbiter, None)}
+    assert rows["comfy:0.37"]["rendering"] is True
+    since = datetime.fromisoformat(rows["comfy:0.37"]["render_since"]).timestamp()
+    assert abs(time.time() - 960 - since) < 2
+    assert rows["b:12b"]["rendering"] is False and rows["b:12b"]["render_since"] is None

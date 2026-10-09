@@ -302,15 +302,20 @@ def render(state: Optional[dict], width: int = 80, height: int = 24,
         # than drawing an empty table over a card with models on it.
         residents = [{"tag": tag} for tag in state.get("residents") or []]
     lines.append(Line(_clip(
-        f" {'RESIDENT':<28} {'COST':>8} {'PORT':>6} {'REQ':>4} {'IDLE':>6}",
+        f" {'RESIDENT':<28} {'COST':>8} {'PORT':>6} {'REQ':>4} {'IDLE':>10}",
         width), "head"))
     if not residents:
         lines.append(Line(" nothing resident", "dim"))
     for row in residents:
+        # Held for a render is busy, however long since a request came through.
+        idle = _ago(row.get("last_use"), now)
+        if row.get("rendering"):
+            since = row.get("render_since")
+            idle = f"render {_ago(since, now)}" if since else "render"
         lines.append(Line(_clip(
             f" {row.get('tag', '?'):<28} {_mb(row.get('cost_mb')):>8}"
             f" {row.get('port') or '—':>6} {row.get('inflight', 0):>4}"
-            f" {_ago(row.get('last_use'), now):>6}", width)))
+            f" {idle:>10}", width)))
 
     # ---- leases
     lines.append(Line(""))

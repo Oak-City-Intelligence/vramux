@@ -201,7 +201,8 @@ function draw() {
   const residents = state.resident_detail
     || (state.residents || []).map((tag) => ({ tag }));
   fill(document.getElementById("residents"), residents.map((r) => row([
-    r.tag, mb(r.cost_mb), r.port ?? "—", r.inflight ?? 0, ago(r.last_use),
+    r.tag, mb(r.cost_mb), r.port ?? "—", r.inflight ?? 0,
+    r.rendering ? (r.render_since ? `render ${ago(r.render_since)}` : "render") : ago(r.last_use),
   ])), "nothing resident", 5);
 
   const leases = (state.leases || []).slice()

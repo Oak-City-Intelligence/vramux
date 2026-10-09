@@ -148,6 +148,8 @@ class Resident:
     # by the scheduler's own release, which also counts the window as served,
     # so the flip-back is not held and the next human job is.
     scheduled: bool = False
+    # Monotonic time the scheduler took hold of it, while `scheduled`.
+    scheduled_since: Optional[float] = None
     # Brought up or taken over by the scheduler, and not asked for by hand
     # since. A load that displaces it does not remember it for
     # `restore_after`: bringing it back for nobody is the flap the scheduler
@@ -160,6 +162,14 @@ class Resident:
     @property
     def tag(self) -> str:
         return self.spec.tag
+
+    @property
+    def last_active(self) -> float:
+        """`last_use`, except that a resident the scheduler holds is in use
+        now: a render's prompts never pass through the arbiter, so its
+        `last_use` stops at the flip and would read as idle for the whole
+        render. Whatever ranks or expires residents by use reads this."""
+        return time.monotonic() if self.scheduled else self.last_use
 
 
 @dataclass
@@ -318,7 +328,7 @@ class ResidencyArbiter:
         residents = self.residents
         if not residents:
             return None
-        return max(residents, key=lambda r: r.last_use)
+        return max(residents, key=lambda r: r.last_active)
 
     @property
     def current_tag(self) -> Optional[str]:
@@ -337,7 +347,7 @@ class ResidencyArbiter:
     def current_specs(self) -> List[ModelSpec]:
         """Every running model, hottest first. What `/api/ps` should report."""
         return [
-            r.spec for r in sorted(self.residents, key=lambda r: -r.last_use)
+            r.spec for r in sorted(self.residents, key=lambda r: -r.last_active)
             if r.backend.alive()
         ]
 
@@ -475,10 +485,13 @@ class ResidencyArbiter:
                 roomed = loaded = time.monotonic()
             self._displaced.pop(spec.tag, None)
             if scheduled:
+                if not resident.scheduled:
+                    resident.scheduled_since = time.monotonic()
                 resident.scheduled = resident.scheduler_owned = True
             elif self._render_hold is None:
                 # Somebody asked for it by hand: its own protections are back.
                 resident.scheduled = resident.scheduler_owned = False
+                resident.scheduled_since = None
             resident.inflight += 1
             resident.drained.clear()
             resident.last_use = time.monotonic()
@@ -604,6 +617,10 @@ class ResidencyArbiter:
             # flip-back is not held, and the next job somebody queues on the
             # stack restarts the window as it would for any resident.
             resident.scheduled = False
+            resident.scheduled_since = None
+            # In use until this moment, though nothing passed through here:
+            # its idle clock starts now, not at the flip.
+            resident.last_use = time.monotonic()
             window = resident.spec.lend_after or 0.0
             resident.last_busy = min(resident.last_busy, time.monotonic() - window)
         resident.inflight = max(0, resident.inflight - 1)
@@ -878,7 +895,7 @@ class ResidencyArbiter:
         return cost <= budget.free_mb
 
     async def _evict_lru(self, incoming: ModelSpec, reason: str) -> None:
-        victim = min(self._residents.values(), key=lambda r: r.last_use)
+        victim = min(self._residents.values(), key=lambda r: r.last_active)
         log.info("making room for %s: %s", incoming.tag, reason)
         await self._evict(victim, incoming=incoming)
 
@@ -1305,7 +1322,7 @@ class ResidencyArbiter:
                 r for r in self.residents
                 if r.inflight == 0
                 and self._effective_idle_timeout(r) > 0
-                and now - r.last_use > self._effective_idle_timeout(r)
+                and now - r.last_active > self._effective_idle_timeout(r)
             ]
             dead = [r for r in self.residents if not r.backend.alive()]
             if not expired and not dead:
@@ -1320,7 +1337,7 @@ class ResidencyArbiter:
                     # starting is registered with no use yet, and the load
                     # holding the lock may have finished since: read it again.
                     timeout = self._effective_idle_timeout(resident)
-                    if timeout <= 0 or time.monotonic() - resident.last_use <= timeout:
+                    if timeout <= 0 or time.monotonic() - resident.last_active <= timeout:
                         continue
                     # Jobs that bypass the router are work, not idleness.
                     if await self._busy_jobs(resident) > 0:

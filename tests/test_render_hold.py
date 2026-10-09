@@ -128,3 +128,22 @@ async def test_a_parked_request_whose_client_left_is_dropped(monkeypatch):
         await asyncio.wait_for(load, 1)
     assert sup.parked == [], "it no longer counts toward llm_latency_bound"
     assert sup.arriving_except("stack:1") == 0
+
+
+async def test_a_resident_held_for_a_render_is_in_use_until_the_scheduler_lets_go():
+    """A render's prompts never pass through the arbiter, so `last_use` stops
+    at the flip. Held, it is in use; let go, its idle clock starts then."""
+    sup = QueueArbiter(drain_timeout=0.2, startup_timeout=5.0)
+    sup.hold_render("stack:1")
+    await sup.acquire(stack(), scheduled=True)
+    resident = sup._residents["stack:1"]
+    resident.last_use -= 1000                      # a 17-minute render
+    assert resident.scheduled_since is not None
+    assert time.monotonic() - resident.last_active < 1, "held is not idle"
+    assert sup._hot_resident() is resident
+
+    sup.release("stack:1", scheduled=True)
+    sup.release_render()
+    assert resident.scheduled_since is None
+    assert time.monotonic() - resident.last_active < 1, \
+        "the idle clock starts when the render ends, not at the flip"

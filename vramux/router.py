@@ -1214,18 +1214,25 @@ def _resident_detail(arbiter, cache) -> List[dict]:
     """
     now_mono = time.monotonic()
     now_wall = time.time()
+
+    def wall(mono):
+        if not mono:
+            return None
+        return datetime.fromtimestamp(
+            now_wall - (now_mono - mono), timezone.utc
+        ).isoformat(timespec="seconds")
+
     rows = []
-    for resident in sorted(arbiter.residents, key=lambda r: -r.last_use):
+    for resident in sorted(arbiter.residents, key=lambda r: -r.last_active):
         rows.append({
             "tag": resident.tag,
             "port": resident.port,
             "inflight": resident.inflight,
-            "last_use": (
-                datetime.fromtimestamp(
-                    now_wall - (now_mono - resident.last_use), timezone.utc
-                ).isoformat(timespec="seconds")
-                if resident.last_use else None
-            ),
+            "last_use": wall(resident.last_use),
+            # Held by the render scheduler: busy for the whole render, though
+            # its prompts never touch `last_use`. Since the flip.
+            "rendering": resident.scheduled,
+            "render_since": wall(resident.scheduled_since) if resident.scheduled else None,
             # What it is believed to cost — measured or declared. None means
             # nothing knows, which is also why it is being served alone.
             "cost_mb": known_cost_mb(cache, resident.spec),
