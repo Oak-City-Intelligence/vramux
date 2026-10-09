@@ -171,10 +171,14 @@ class Scheduler:
 
     def __init__(
         self, registry: ModelRegistry, arbiter: ResidencyArbiter, store: JobStore,
+        standin=None,
     ) -> None:
         self.registry = registry
         self.arbiter = arbiter
         self.store = store
+        # What a fronted entry (`front_port`) keeps between flips: snapshots,
+        # held uploads, copies of outputs. `standin.StandIn`, or None.
+        self.standin = standin
         self.mode = LLM
         self.render_model: Optional[str] = None
         self.window: Optional[Dict[str, Any]] = None
@@ -223,6 +227,8 @@ class Scheduler:
         if self._session is not None:
             await self._session.close()
             self._session = None
+        if self.standin is not None:
+            await self.standin.close()
         await self.store.flush()
 
     def wake(self) -> None:
@@ -379,6 +385,10 @@ class Scheduler:
                        timings.get("load_s", 0.0), pending, trigger)
         reason = "drained"
         try:
+            if spec.front_port is not None and self.standin is not None:
+                # Before any prompt: the uploads its prompts may name, and a
+                # fresh look at what the stack has installed.
+                await self.standin.stack_up(spec, self.arbiter.upstream_for(spec.tag))
             reason = await self._drain(spec, batch)
         except _Lost as exc:
             reason = f"lost the stack: {exc}"
@@ -388,11 +398,22 @@ class Scheduler:
             parked = len(self.arbiter.parked)
             self._owed, self._owed_logged = self.arbiter.parked_tokens, False
             self.arbiter.release(spec.tag, scheduled=True)
+            if spec.front_port is not None:
+                # A fronted stack runs only while work is queued for it. Under
+                # the hold, so the requests parked behind it find an empty card
+                # rather than racing the stop for it.
+                await self._stop_stack(spec)
             self.arbiter.release_render()
             self.mode, self.render_model = LLM, None
             log.info("render over on %s (%s); %d request(s) were parked",
                      spec.tag, reason, parked)
             self._watch = asyncio.create_task(self._time_to_llm(spec.tag, released, parked))
+
+    async def _stop_stack(self, spec: ModelSpec) -> None:
+        try:
+            await self.arbiter.evict(spec.tag)
+        except Exception:
+            log.exception("could not stop %s after its render", spec.tag)
 
     def _fail_head_job(self, spec: ModelSpec, starts: int) -> None:
         open_jobs = self.store.open_jobs(spec.tag)
@@ -427,9 +448,12 @@ class Scheduler:
                 # Counted from when the window met the stack, so prompts that
                 # finished before it opened are not counted towards it.
                 await self._window_baseline(base)
-            if window is not None:
+            if window is not None or (spec.front_port is not None and not self.arbiter.parked):
                 # The card is held for the window anyway: jobs that arrive
                 # during it run during it, rather than flipping again after.
+                # So for a fronted stack while nobody waits for the card: the
+                # agent that submits its next prompt as the first one renders
+                # would otherwise pay a second pair of handovers for it.
                 batch |= self.store.open_keys(spec.tag)
             bound = spec.llm_latency_bound
             parked = self.arbiter.parked
@@ -497,7 +521,7 @@ class Scheduler:
             # away. Look before submitting again.
             where = await self._locate(base, wf.prompt_id)
             if isinstance(where, dict):
-                self._settle(spec, job, wf, where)
+                await self._settle(spec, base, job, wf, where)
                 return
             if where == "queued":
                 await self._follow(spec, base, job, wf)
@@ -529,12 +553,7 @@ class Scheduler:
         try:
             async with self._session.post(
                 f"{base}/prompt",
-                json={
-                    "prompt": wf.prompt, "client_id": f"vramux-{job.id}",
-                    # Kept by the stack with the prompt, in its queue and its
-                    # history: how a submit whose answer was lost is found.
-                    "extra_data": {"vramux": self._marker(job, wf)},
-                },
+                json=self._prompt_body(job, wf),
                 timeout=aiohttp.ClientTimeout(total=_PROMPT_TIMEOUT),
             ) as resp:
                 body = await resp.json(content_type=None)
@@ -560,6 +579,27 @@ class Scheduler:
         self.store.changed()
         log.info("job %s workflow %d submitted to %s as %s",
                  job.id, wf.index, spec.tag, wf.prompt_id)
+
+    def _prompt_body(self, job: Job, wf: Workflow) -> Dict[str, Any]:
+        body = {
+            "prompt": wf.prompt, "client_id": f"vramux-{job.id}",
+            # Kept by the stack with the prompt, in its queue and its
+            # history: how a submit whose answer was lost is found.
+            "extra_data": {"vramux": self._marker(job, wf)},
+        }
+        if wf.front:
+            # Submitted through a front: the client's own fields, under the
+            # prompt id it was handed, so the stack's history, queue and
+            # progress messages carry the id the client is polling for.
+            sent = dict(wf.front.get("body") or {})
+            extra = sent.get("extra_data") if isinstance(sent.get("extra_data"), dict) else {}
+            body = {
+                **sent, **body,
+                "prompt_id": wf.front["prompt_id"],
+                "client_id": sent.get("client_id") or body["client_id"],
+                "extra_data": {**extra, **body["extra_data"]},
+            }
+        return body
 
     @staticmethod
     def _marker(job: Job, wf: Workflow) -> Dict[str, Any]:
@@ -605,7 +645,7 @@ class Scheduler:
             await asyncio.sleep(_HISTORY_POLL)
             where = await self._locate(base, wf.prompt_id)
             if isinstance(where, dict):
-                self._settle(spec, job, wf, where)
+                await self._settle(spec, base, job, wf, where)
                 return
             if where == "queued":
                 absent = 0
@@ -625,7 +665,14 @@ class Scheduler:
                     return
                 absent = 0
 
-    def _settle(self, spec: ModelSpec, job: Job, wf: Workflow, entry: Dict) -> None:
+    async def _settle(self, spec: ModelSpec, base: str, job: Job, wf: Workflow,
+                      entry: Dict) -> None:
+        if spec.front_port is not None:
+            wf.history = {k: v for k, v in entry.items() if k != "prompt"}
+            if self.standin is not None:
+                # Before the flip back: once the stack stops, vramux's copy is
+                # the only one a client can reach.
+                await self.standin.keep_outputs(spec, base, job, wf, entry)
         error = error_of(entry)
         if error is not None:
             self.store.mark_failed(job, wf, error)

@@ -23,7 +23,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 log = logging.getLogger("vramux.jobs")
 
@@ -103,6 +103,8 @@ def _workflow_from(row) -> "Workflow":
         outputs=_typed(row.get("outputs", []), list, "outputs"),
         error=_typed(row.get("error"), str, "error", optional=True),
         attempts=_typed(row.get("attempts", 0), int, "attempts"),
+        front=_typed(row.get("front"), dict, "front", optional=True),
+        history=_typed(row.get("history"), dict, "history", optional=True),
     )
     if state not in _STATES:
         # A state this version does not know is not a reason to lose the
@@ -141,6 +143,18 @@ class Workflow:
     outputs: List[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
     attempts: int = 0
+    # Submitted through a stand-in front (`standin.py`): the prompt id vramux
+    # handed the client, the queue number, and the client's own submit fields
+    # (client_id, extra_data, ...), which go to the stack with the prompt so
+    # its history and progress messages match what the client was told.
+    front: Optional[Dict[str, Any]] = None
+    # The stack's history entry for the prompt, minus the graph, kept so the
+    # front can answer `/history` after the stack has stopped.
+    history: Optional[Dict[str, Any]] = None
+
+    @property
+    def front_id(self) -> Optional[str]:
+        return self.front.get("prompt_id") if self.front else None
 
     def to_json(self, with_prompt: bool = True) -> Dict[str, Any]:
         row = {
@@ -149,6 +163,10 @@ class Workflow:
         }
         if with_prompt:
             row["prompt"] = self.prompt
+        if self.front is not None:
+            row["front"] = self.front
+        if self.history is not None:
+            row["history"] = self.history
         return row
 
 
@@ -191,6 +209,19 @@ class Job:
         }
 
 
+def _stored(wf: Workflow) -> Dict[str, Any]:
+    """A workflow as the file keeps it. Finished, it drops its graph and the
+    client's submit body (a browser sends its whole editor graph along as
+    extra_data); what a front still answers with — the id, the number, the
+    history entry — stays."""
+    if wf.state not in TERMINAL:
+        return wf.to_json(with_prompt=True)
+    row = wf.to_json(with_prompt=False)
+    if "front" in row:
+        row["front"] = {k: v for k, v in row["front"].items() if k != "body"}
+    return row
+
+
 class JobStore:
     """Every job vramux knows about, persisted on each change."""
 
@@ -206,6 +237,9 @@ class JobStore:
         self._dirty = False
         self._writer: Optional[asyncio.Task] = None
         self._write_lock = asyncio.Lock()
+        # Called with each finished job the store forgets, so what was kept
+        # beside it (a front's copies of its outputs) goes with it.
+        self.on_drop: List[Callable[[Job], None]] = []
         if path is not None:
             self._load()
 
@@ -243,6 +277,23 @@ class JobStore:
         """(job id, index) of every workflow on `model` that still needs the card."""
         return {(j.id, w.index) for j in self.open_jobs(model) for w in j.open_workflows()}
 
+    def find_prompt(self, model: str, prompt_id: str) -> Optional[tuple]:
+        """(job, workflow) on `model` known to clients as `prompt_id`."""
+        for job in self._jobs.values():
+            if job.model != model:
+                continue
+            for wf in job.workflows:
+                if prompt_id in (wf.front_id, wf.prompt_id):
+                    return job, wf
+        return None
+
+    def next_number(self) -> int:
+        """The next queue number a front hands out: one past every one so far."""
+        return 1 + max(
+            (int(w.front.get("number", 0)) for j in self._jobs.values()
+             for w in j.workflows if w.front), default=0,
+        )
+
     def position(self, job: Job) -> int:
         """Open jobs ahead of this one on the same model; 0 is next."""
         ahead = 0
@@ -254,10 +305,14 @@ class JobStore:
 
     # ---- changing -------------------------------------------------------------
 
-    def submit(self, model: str, prompts: List[Dict[str, Any]]) -> Job:
+    def submit(self, model: str, prompts: List[Dict[str, Any]],
+               fronts: Optional[List[Dict[str, Any]]] = None) -> Job:
         job = Job(
             id=uuid.uuid4().hex, model=model, created=time.time(),
-            workflows=[Workflow(index=i, prompt=p) for i, p in enumerate(prompts)],
+            workflows=[
+                Workflow(index=i, prompt=p, front=fronts[i] if fronts else None)
+                for i, p in enumerate(prompts)
+            ],
         )
         self._jobs[job.id] = job
         log.info("job %s: %d workflow(s) queued for %s", job.id, len(prompts), model)
@@ -277,6 +332,17 @@ class JobStore:
         self._finish_if_done(job)
         self.changed()
         return n
+
+    def cancel_workflow(self, job: Job, wf: Workflow) -> bool:
+        """Cancel one workflow of a job if it has not started."""
+        if wf.state != PENDING:
+            return False
+        wf.state = CANCELLED
+        if all(w.state == CANCELLED for w in job.workflows):
+            job.cancelled = True
+        self._finish_if_done(job)
+        self.changed()
+        return True
 
     def mark_running(self, job: Job, wf: Workflow) -> None:
         wf.state = RUNNING
@@ -332,6 +398,11 @@ class JobStore:
             drop += [j for j in finished if j not in drop][:excess]
         for job in drop:
             del self._jobs[job.id]
+            for hook in self.on_drop:
+                try:
+                    hook(job)
+                except Exception:
+                    log.exception("could not clear what was kept for job %s", job.id)
 
     # ---- persistence ----------------------------------------------------------
 
@@ -346,9 +417,7 @@ class JobStore:
                 "id": job.id, "model": job.model,
                 "created_wall": job.created, "started_wall": job.started,
                 "finished_wall": job.finished, "cancelled": job.cancelled,
-                "workflows": [
-                    w.to_json(with_prompt=w.state not in TERMINAL) for w in job.workflows
-                ],
+                "workflows": [_stored(w) for w in job.workflows],
             })
         return json.dumps({"jobs": rows, "handovers": self.handovers})
 
