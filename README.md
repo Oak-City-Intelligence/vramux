@@ -64,7 +64,10 @@ not defended.
   serves, admitting it first. This is how a non-LLM backend (an image stack)
   is a resident like any other: `POST /m/imagestack:1/prompt` makes room, brings
   the container up, and forwards. Websockets are not proxied; a UI uses the
-  backend's own port once it is loaded.
+  backend's own port once it is loaded. For an entry with a `front_port`
+  (below) `/m/{tag}/...` gives the front's answers instead and never loads,
+  and an empty `/api/generate` or `/api/chat` naming it is refused with 409:
+  only the scheduler starts it
 - a docker entry may set `health_path` (default `/health`) for a server that
   says ready elsewhere, and `idle_timeout: 0` for one whose traffic bypasses
   vramux and so can never be seen to be idle
@@ -84,6 +87,22 @@ not defended.
   no authentication, so `/m/{tag}/...` answers 403 rather than hand any local
   caller what a firewall rule on that port refuses them, and the entry cannot
   take `jobs:`. Loading and evicting it work as for any model
+- `allow_uids: [0, 1000]` names the local users who may reach an entry, and
+  makes it private. vramux reads each caller's uid from the kernel's socket
+  table (`/proc/net/tcp` and `tcp6`: the client socket's owner) and checks it
+  on every route that names the entry: its front, `/m/`, load and unload,
+  `/api/show`, `/gpu/evict`, every `/gpu/jobs` route including the window, and
+  chat and completion requests. Anybody else gets 403 with a body that names
+  nothing but the tag they asked for. The listings leave it out for them:
+  `/api/tags`, `/v1/models`, `/api/ps`, `/gpu/jobs`, and its rows in
+  `/gpu/state` and `/gpu/events` (a process it owns stays on the card's list,
+  owner "private", because its memory is real). A caller whose uid cannot be
+  found — the table unreadable, a client in another network namespace — is
+  refused. Root is not implied: list 0 if root should get in. With
+  `allow_uids` set a private entry may take `jobs:` and a `front_port`, and
+  `/m/` answers the listed users. `private: true` without it keeps the old
+  meaning. An entry without `allow_uids` is never checked, and no request
+  reads the socket table unless some entry has one
 - render jobs, for a workflow-server entry with `jobs: comfy`: the card is
   shared between language models and renders in time slices, not flipped per
   request. `POST /gpu/jobs {model, workflows: [...]}` (or `workflow: {...}`)
@@ -112,6 +131,44 @@ not defended.
   run in it. Jobs survive a restart
   (`vramux/jobs.json` under the XDG state dir, or `VRAMUX_JOBS_FILE`); each handover
   is timed both ways, logged, and shown by `vramux top`
+- `front_port: P`, on a `jobs: comfy` entry, makes vramux stand in for the
+  workflow server on `127.0.0.1:P`, at root paths, in the same process. An
+  agent or a browser uses the server's ordinary API there and nothing else,
+  polls as often as it likes, and never moves the card by asking:
+  - while the scheduler has the stack running, every request is proxied
+    verbatim, the `/ws` websocket included. Nothing is held in flight, so an
+    open browser does not keep the card from the language models
+  - while the stack is stopped, vramux answers from what it holds and starts
+    nothing: `system_stats`, `object_info[/{node}]`, `models[/{folder}]`,
+    `embeddings` and `extensions` from a snapshot taken each time the stack
+    comes up (`system_stats` gains a `vramux` key with the snapshot's age);
+    `queue` and `history[/{id}]` from the job store, in the server's shapes;
+    `view` from vramux's copy of each finished prompt's outputs, fetched
+    before the flip back; `upload/image` and `upload/mask` held and replayed
+    to the stack on the next flip, before any prompt runs. `/ws` stays open
+    and reports the queue. Any other route is 503 with `Retry-After`
+  - `POST /prompt`, either way, queues a render job and answers
+    `{prompt_id, number, node_errors}` at once. The id is minted by vramux, or
+    the client's own `prompt_id` is kept, and the stack is handed the prompt
+    under it with the client's `client_id` and `extra_data`, so the id the
+    client polls is the one the stack's history and progress messages carry.
+    A prompt the stack refuses lands in that id's history as an error
+  - `POST /interrupt {prompt_id}` and `POST /queue {delete: [...]}` or
+    `{clear: true}` cancel what has not started; while the stack runs they
+    also go on to it
+  - every route answers with and without the `/api` prefix, as the server's
+    own does
+  - the stack runs only while work is queued: the scheduler stops it at every
+    flip back, under the render hold, so a render batch costs one swap out
+    and one back, and the language models parked behind it find an empty card.
+    While nobody is parked, a prompt submitted during a render runs in it
+  `restore_after` and `lend_after` are refused beside `front_port` — both
+  exist to keep or bring back a stack that is now stopped on purpose. In
+  practice the front takes the stack's old port, and the stack's own `port:`
+  moves to one only vramux uses, so a client changes nothing. Copies and
+  held uploads live under `vramux/standin/` in the XDG state dir (or
+  `VRAMUX_STANDIN_DIR`), mode 0700, and outputs go when their job is
+  forgotten. vramux never reads the stack's own directories
 
 ## Install
 
@@ -169,6 +226,7 @@ documents both backend kinds.
 | `VRAMUX_SAMPLE_INTERVAL` | `300` | seconds between usage-history samples; clamped up to the 5 s lease sweep it rides on |
 | `VRAMUX_EVENT_INTERVAL` | `1` | seconds between readings while a console is watching; nothing is read when none is |
 | `VRAMUX_JOBS_FILE` | `vramux/jobs.json` in the XDG state dir | where queued and recent render jobs are kept |
+| `VRAMUX_STANDIN_DIR` | `vramux/standin` in the XDG state dir | snapshots, held uploads and output copies for fronted entries |
 | `VRAMUX_EVENT_KEEPALIVE` | `15` | seconds of an unchanged card before the event stream sends a comment line |
 
 The older `MYLLAMA_*` names still work, warning once each.
@@ -398,6 +456,10 @@ vramux/
   residency.py    who is on the card: admission, eviction, drain, idle
   translate.py    OpenAI <-> ollama wire format
   router.py       aiohttp routes
+  jobs.py         render jobs: the store, persisted on every change
+  scheduler.py    the card's two tenants, language models and renders
+  standin.py      a workflow server's API on a front port, stack up or down
+  peers.py        a loopback caller's uid, from the kernel's socket tables
 tests/            GPU-less; no card, no llama.cpp, no docker required
 examples/
   docker-backend/ a complete container backend, and the contract it satisfies

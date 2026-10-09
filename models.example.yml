@@ -143,3 +143,32 @@ models:
   #  exclusive: true
   #  idle_timeout: 0
   #  family: imagestack
+
+  # The same stack, fronted. vramux listens on `front_port` and stands in for
+  # the server there: proxied while the scheduler runs it, answered from
+  # snapshots, the job store and its own copies of outputs while it is
+  # stopped, and every POST /prompt a render job. Polling it never moves the
+  # card, and the stack is stopped after every render. Give the front the
+  # port clients already use and move the stack's own `port` to one nothing
+  # else does (publish it on loopback only, or not at all beyond vramux).
+  # `restore_after` and `lend_after` are refused here: the stack runs only
+  # while work is queued.
+  #
+  # `allow_uids` makes it private to the local users listed, by uid, read off
+  # each caller's socket: they reach it on every route, everybody else gets
+  # 403 and does not see it listed. Root is not implied — list 0 to let it in.
+  #imagestack-private:1:
+  #  kind: docker
+  #  compose_file: /path/to/image-stack/docker-compose.yml
+  #  compose_service: imagestack
+  #  port: 18188                # the stack's own, used only by vramux
+  #  front_port: 8188           # where clients point, unchanged
+  #  allow_uids: [0, 1000]
+  #  health_path: /system_stats
+  #  busy_path: /queue
+  #  jobs: comfy
+  #  render_start_deadline: 120 # a busy chat model still lets renders through
+  #  llm_latency_bound: 60
+  #  exclusive: true
+  #  idle_timeout: 0
+  #  family: imagestack
