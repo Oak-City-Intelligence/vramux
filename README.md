@@ -166,10 +166,21 @@ not defended.
     the client's own `prompt_id` is kept, and the stack is handed the prompt
     under it with the client's `client_id` and `extra_data`, so the id the
     client polls is the one the stack's history and progress messages carry.
-    A prompt that is not in API format (a saved UI workflow, a node with no
-    `class_type`, a class the last snapshot says is not installed) is 400 at
-    once, in the server's own error shape, and never moves the card.
+    A prompt the server would certainly refuse (a node with no `class_type`,
+    a class the last snapshot says is not installed) is 400 at once, in the
+    server's own error shape, and never moves the card.
     A prompt the stack refuses lands in that id's history as an error
+  - a saved workflow, as the editor saves it, is accepted by `POST /prompt`
+    and converted to API format first; `POST /workflow/convert` answers the
+    converted `{"prompt": ...}` without queueing it. The conversion
+    (`vramux/workflow.py`) follows the editor's own export from the snapshot's
+    node definitions: widget values by position, hidden seed controls,
+    reroutes, primitives and Set/Get pairs followed, muted nodes dropped,
+    bypassed ones joined across by type, subgraphs flattened as
+    `outer:inner`, at default editor settings. What it cannot convert exactly
+    (a missing node, a widget kind it does not model, `{a|b}` text the editor
+    draws at random) is 400 naming the node; with no snapshot yet it is 503
+    with `Retry-After`. Nothing is asked of the stack either way
   - `POST /interrupt {prompt_id}` and `POST /queue {delete: [...]}` or
     `{clear: true}` cancel what has not started; while the stack runs they
     also go on to it
@@ -478,6 +489,7 @@ vramux/
   jobs.py         render jobs: the store, persisted on every change
   scheduler.py    the card's two tenants, language models and renders
   standin.py      a workflow server's API on a front port, stack up or down
+  workflow.py     a saved editor graph converted to the API prompt it queues
   peers.py        a loopback caller's uid, from the kernel's socket tables
 tests/            GPU-less; no card, no llama.cpp, no docker required
 examples/

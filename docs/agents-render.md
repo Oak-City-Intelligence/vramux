@@ -4,11 +4,19 @@ The image stack is at its front address, for example `http://127.0.0.1:8188`
 (your operator gives you the real one). Use the workflow server's ordinary
 HTTP API there, exactly as the server documents it:
 
-- `POST /prompt` with `{"prompt": <API-format workflow>}`: answers `{prompt_id, number, node_errors}` at once
-  (a saved UI workflow is refused with 400 at once: export it with Export (API))
+- `POST /prompt` with `{"prompt": <workflow>}`: answers `{prompt_id, number, node_errors}` at once.
+  The workflow may be API format or a saved workflow exactly as the editor saved it
+- `POST /workflow/convert` with a saved workflow: answers `{"prompt": <API format>}`, queues nothing
 - `GET /history/{prompt_id}`: empty `{}` until the prompt finishes
 - `GET /view?filename=...&subfolder=...&type=output`: the finished file
 - `POST /upload/image` (multipart, field `image`): an input image
+
+Saved workflows: submit them as they are. To change values (prompt text,
+seed, steps, size), call `/workflow/convert`, edit values in the result, and
+`POST /prompt` that body. Edit values only; never add, remove or rewire
+nodes. A workflow vramux cannot convert exactly is refused with 400 naming
+the node and why; a 503 means it has no node definitions yet (retry after the
+stack has run once, or send API format).
 
 What to expect:
 

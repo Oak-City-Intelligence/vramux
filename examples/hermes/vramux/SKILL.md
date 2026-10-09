@@ -48,6 +48,10 @@ In short:
 - Use the workflow server's ordinary API there: `POST /prompt`, poll
   `GET /history/{prompt_id}`, fetch with `GET /view`, inputs with
   `POST /upload/image`.
+- A saved workflow may be submitted to `/prompt` as it is. To change values,
+  `POST /workflow/convert` it, edit values only in the returned `prompt`
+  (never add, remove or rewire nodes), and submit that. A 400 names the node
+  it cannot convert.
 - Poll as often as you like and keep thinking between steps; asking never
   moves the card. It always says it is ready.
 - Renders start when vramux hands the card over, which can take a few
