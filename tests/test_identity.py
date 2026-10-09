@@ -209,3 +209,29 @@ async def test_auto_never_resolves_to_an_entry_the_caller_cannot_see(rig):
     assert MINE not in await resp.text()
     caller.uid = TENANT
     assert MINE in await (await client.post("/api/show", json={"model": "auto"})).text()
+
+
+async def test_a_lease_naming_a_private_entry_is_listed_only_for_its_users():
+    from vramux.residency import ResidencyArbiter
+    from test_lease import FakeObserver, broker
+
+    mine = spec(MINE, kind=KIND_DOCKER, jobs="comfy", private=True,
+                allow_uids=frozenset({TENANT}))
+    observer = FakeObserver()
+    arbiter = ResidencyArbiter(observer=None)
+    caller = Caller()
+    app = make_app(Reg(mine, spec("llm:27b")), arbiter, broker(observer, sweep_interval=60),
+                   identity=PeerUids(caller.read))
+    arbiter.observer = observer
+    async with TestClient(TestServer(app)) as client:
+        caller.uid = TENANT
+        for owner in (f"{MINE} batch", "someone"):
+            resp = await client.post("/gpu/lease", json={"mb": 1000, "owner": owner, "ttl": 60})
+            assert resp.status == 200
+        for uid, owners in ((TENANT, {f"{MINE} batch", "someone"}), (STRANGER, {"someone"}),
+                            (None, {"someone"})):
+            caller.uid = uid
+            listed = (await (await client.get("/gpu/lease")).json())["leases"]
+            assert {l["owner"] for l in listed} == owners, uid
+            state = await (await client.get("/gpu/state")).json()
+            assert {l["owner"] for l in state["leases"]} == owners, uid

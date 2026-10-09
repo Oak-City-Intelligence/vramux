@@ -303,6 +303,13 @@ class Router:
         one, so a refusal does not tell a stranger the entry is there."""
         return spec is not None and not self.allowed(request, spec)
 
+    def names_hidden(self, visible):
+        """A predicate on free text: does it name an entry this caller may
+        not see? For what carries a tag only inside a string — a lease's
+        owner, which its holder chose."""
+        hidden = [s.tag for s in self.registry.all() if s.allow_uids and not visible(s.tag)]
+        return lambda text: bool(hidden) and isinstance(text, str) and any(t in text for t in hidden)
+
     @staticmethod
     def not_found(name: str) -> web.Response:
         return web.json_response({"error": f"model '{name}' not found"}, status=404)
@@ -337,6 +344,8 @@ class Router:
             for p in payload.get("processes") or []
         ]
         out["unlocated_owners"] = [o for o in payload.get("unlocated_owners") or [] if visible(o)]
+        names = self.names_hidden(visible)
+        out["leases"] = [l for l in payload.get("leases") or [] if not names(l.get("owner"))]
         if self.scheduler is not None:
             out["scheduler"] = self.scheduler.state(visible)
         return out
@@ -800,11 +809,13 @@ class Router:
             return _lease_error(exc)
         return web.json_response(await self.broker.view(lease))
 
-    async def lease_list(self, _request: web.Request) -> web.Response:
+    async def lease_list(self, request: web.Request) -> web.Response:
         if self.broker is None:
             return web.json_response({"error": "leasing disabled"}, status=503)
+        names = self.names_hidden(self.visible(request))
         try:
-            return web.json_response({"leases": await self.broker.views()})
+            leases = [l for l in await self.broker.views() if not names(l.get("owner"))]
+            return web.json_response({"leases": leases})
         except LeaseError as exc:
             return _lease_error(exc)
 
