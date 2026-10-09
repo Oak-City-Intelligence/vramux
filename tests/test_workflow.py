@@ -312,3 +312,21 @@ def test_a_subgraph_node_with_values_on_legacy_promoted_widgets_is_refused():
     assert caught.value.node_id == "10" and "proxyWidgets" in caught.value.reason
     wf["nodes"][2]["widgets_values"] = []
     assert convert(wf, DEFS)["10:3"]["inputs"]["steps"] == 20
+
+
+def test_a_bypassed_node_feeding_an_untyped_input_passes_on_its_input_that_fits_its_output():
+    defs = {**DEFS,
+            "Swap": {"input": {"required": {"a": ["LATENT", {}], "b": ["IMAGE", {}]}},
+                     "output": ["IMAGE", "LATENT"], "python_module": "nodes"},
+            "Sink": {"input": {}, "output": [], "python_module": "nodes"}}
+    sink = node(3, "Sink", inputs=[("x", 3)])
+    del sink["inputs"][0]["type"]     # an input the definition no longer has, saved untyped
+    wf = graph([
+        node(1, "EmptyLatent", [64, 64, 1], outputs=[("LATENT", "LATENT", [1])]),
+        node(4, "LoadImage", ["in.png", "image"], outputs=[("IMAGE", "IMAGE", [2])]),
+        node(2, "Swap", mode=4, inputs=[("a", 1), ("b", 2)],
+             outputs=[("IMAGE", "IMAGE", []), ("LATENT", "LATENT", [3])]),
+        sink,
+    ], [[1, 1, 0, 2, 0, "LATENT"], [2, 4, 0, 2, 1, "IMAGE"], [3, 2, 1, 3, 0, "LATENT"]])
+    # Input 1 (IMAGE) does not fit output 1 (LATENT); the first input that does is taken.
+    assert convert(wf, defs)["3"]["inputs"] == {"x": ["1", 0]}

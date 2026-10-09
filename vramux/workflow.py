@@ -883,7 +883,7 @@ class Converter:
         if not isinstance(slot, int) or not 0 <= slot < len(node.outputs):
             raise node.refuse(f"it has no output {slot} to bypass", self._exec_id(chain, node))
         out_type = node.outputs[slot]
-        if want in ("*", "") or want is None:
+        if want in ("*", ""):
             if not inputs:
                 raise node.refuse("it is bypassed but has no input to pass on",
                                   self._exec_id(chain, node))
@@ -933,8 +933,9 @@ def _after_set(target: Node, widget: Widget, value: Any) -> Any:
         if not rnd:
             return value
         rounded = _js_round(value / rnd) * rnd
-        fixed = float(Decimal(repr(rounded)).quantize(Decimal(1).scaleb(-int(precision)),
-                                                      rounding=ROUND_HALF_UP))
+        # JS toFixed: the exact binary value, halves away from zero.
+        fixed = float(Decimal(rounded).quantize(Decimal(1).scaleb(-int(precision)),
+                                                rounding=ROUND_HALF_UP))
         return min(max(fixed, low), high)
     return value
 
