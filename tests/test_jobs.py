@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import time
 
 import pytest
@@ -158,3 +160,45 @@ def test_an_unknown_state_fails_the_workflow_on_load(tmp_path):
     assert job.workflows[0].state == FAILED
     assert job.workflows[0].error == "unknown state on load"
     assert job.workflows[1].state == PENDING
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_an_unreadable_file_is_set_aside_and_no_output_copy_is_swept(tmp_path):
+    from vramux.standin import StandIn
+
+    path = tmp_path / "jobs.json"
+    path.write_text(json.dumps({"jobs": []}))
+    path.chmod(0)
+    kept = tmp_path / "standin" / "img_1" / "outputs" / "somejob"
+    kept.mkdir(parents=True)
+    (kept / "index.json").write_text("[]")
+    store = JobStore(path)
+    assert store.all() == [] and not store.loaded
+    [aside] = list(tmp_path.glob("jobs.json.corrupt-*"))
+    aside.chmod(0o600)
+    assert json.loads(aside.read_text()) == {"jobs": []}
+    StandIn(tmp_path / "standin", store)
+    assert kept.is_dir(), "copies of jobs the store could not read are not swept"
+
+
+def test_a_file_that_cannot_be_set_aside_stops_startup(tmp_path, monkeypatch):
+    from vramux import jobs as jobs_mod
+
+    path = tmp_path / "jobs.json"
+    path.write_text("not json")
+
+    def refuse(*_a):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(jobs_mod.os, "replace", refuse)
+    with pytest.raises(jobs_mod.JobFileUnreadable):
+        JobStore(path)
+    assert path.read_text() == "not json"
+
+
+def test_the_job_file_is_private_to_its_owner(tmp_path):
+    path = tmp_path / "jobs.json"
+    store = JobStore(path)
+    assert store.loaded
+    store.submit("img:1", [{"a": {}}])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600

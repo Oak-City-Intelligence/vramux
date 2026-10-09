@@ -203,6 +203,10 @@ class StandIn:
         was down) are dropped at startup."""
         if not self.root.is_dir():
             return
+        if not self.store.loaded:
+            # The job file was set aside: its jobs are unknown, not gone.
+            log.warning("job file was not loaded; keeping every output copy")
+            return
         for outputs in self.root.glob("*/outputs"):
             for job_dir in outputs.iterdir():
                 if self.store.get(job_dir.name) is None:

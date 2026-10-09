@@ -64,11 +64,20 @@ def _write_file(path: Path, text: str) -> None:
     queue that is gone. Run off the event loop — an fsync can take a while."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    with open(tmp, "w") as fh:
+    # 0600: the file holds every job's prompts and history, a private
+    # tenant's included, and the umask would leave it readable by everyone.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as fh:
         fh.write(text)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+class JobFileUnreadable(RuntimeError):
+    """The job file exists, cannot be read, and cannot be set aside either.
+    Starting would write an empty queue over it, so vramux does not start."""
 
 
 class _Unreadable(ValueError):
@@ -240,6 +249,10 @@ class JobStore:
         # Called with each finished job the store forgets, so what was kept
         # beside it (a front's copies of its outputs) goes with it.
         self.on_drop: List[Callable[[Job], None]] = []
+        # True once the store holds what the file held (or there was no
+        # file). False after a file was set aside: what was kept beside its
+        # jobs must not be swept as if those jobs were gone.
+        self.loaded = path is None
         if path is not None:
             self._load()
 
@@ -458,16 +471,19 @@ class JobStore:
         keeps its prompt id, for the scheduler to look up once the workflow
         server is up — it cannot be settled from here.
 
-        A file this version cannot read never stops startup: it is set aside
-        beside itself, named, and the store starts empty. Silently dropping
-        the rows that do not parse would lose jobs without saying which.
+        A file this version cannot read or parse never stops startup: it is
+        set aside beside itself, named, and the store starts empty. Silently
+        dropping the rows that do not parse would lose jobs without saying
+        which. A file that cannot even be set aside does stop startup: the
+        first save would write an empty queue over it.
         """
         try:
             text = self._path.read_text()
         except FileNotFoundError:
+            self.loaded = True
             return
         except OSError as exc:
-            log.warning("ignoring unreadable job state %s: %s", self._path, exc)
+            self._set_aside(f"it cannot be read ({exc})")
             return
         try:
             data = json.loads(text)
@@ -476,20 +492,22 @@ class JobStore:
             jobs = [_job_from(r) for r in _typed(data.get("jobs", []), list, "jobs")]
             handovers = _typed(data.get("handovers", []), list, "handovers")
         except (ValueError, TypeError) as exc:
-            aside = self._path.with_name(f"{self._path.name}.corrupt-{int(time.time())}")
-            try:
-                os.replace(self._path, aside)
-            except OSError:
-                aside = None
-            log.error(
-                "%s is not a job file this vramux can read (%s) — %s; starting empty",
-                self._path, exc,
-                f"set aside as {aside.name}" if aside else "and it could not be set aside",
-            )
+            self._set_aside(f"it is not a job file this vramux can read ({exc})")
             return
+        self.loaded = True
         for job in jobs:
             self._jobs[job.id] = job
             if not job.terminal:
                 log.info("restored job %s (%s), %d workflow(s) open",
                          job.id, job.state, len(job.open_workflows()))
         self.handovers = handovers[-HANDOVER_KEEP:]
+
+    def _set_aside(self, why: str) -> None:
+        aside = self._path.with_name(f"{self._path.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(self._path, aside)
+        except OSError as exc:
+            log.error("%s: %s, and it could not be set aside (%s) — not starting, "
+                      "rather than write an empty queue over it", self._path, why, exc)
+            raise JobFileUnreadable(f"{self._path}: {why}; set aside failed: {exc}") from None
+        log.error("%s: %s — set aside as %s; starting empty", self._path, why, aside.name)
