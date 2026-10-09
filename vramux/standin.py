@@ -26,7 +26,9 @@ looking like the server itself:
   the scheduler stops it after every flip back. A saved graph, as the
   server's editor saves it, is converted to a prompt first (`workflow.py`),
   from the snapshot's node definitions; `POST /workflow/convert` answers the
-  converted prompt without queueing it.
+  converted prompt without queueing it. What the server's validation would
+  certainly refuse is refused here at once, in its words (`validate.py`):
+  a refusal at the stack costs a swap each way.
 
 Every route is served with and without the `/api` prefix, as the server
 itself does. The front checks `allow_uids` on every request, as `/m/` does.
@@ -54,6 +56,7 @@ from aiohttp import web
 
 from .jobs import CANCELLED, DONE, FAILED, PENDING, RUNNING, TERMINAL, Job, JobStore, Workflow
 from .registry import ModelSpec
+from .validate import validate
 from .workflow import Refused, convert, is_saved_workflow
 
 log = logging.getLogger("vramux.standin")
@@ -789,6 +792,12 @@ class Front:
         refused = _refuse_graph(graph, self.standin.snapshot(self.tag))
         if refused is not None:
             return refused
+        node_errors = {}
+        if body.get("validate") is not False:
+            verdict = self._validate(graph, body.get("partial_execution_targets"))
+            if verdict is not None and not verdict.ok:
+                return web.json_response(verdict.body(), status=400)
+            node_errors = verdict.node_errors if verdict is not None else {}
         pid = body.get("prompt_id")
         if pid is None:
             pid = str(uuid.uuid4())
@@ -799,12 +808,26 @@ class Front:
         elif self.store.find_prompt(self.tag, pid):
             return _error("invalid_prompt_id", "prompt_id is already in use")
         number = self.store.next_number()
-        kept = {k: v for k, v in body.items() if k not in ("prompt", "prompt_id", "number", "front")}
+        kept = {k: v for k, v in body.items()
+                if k not in ("prompt", "prompt_id", "number", "front", "validate")}
         self.store.submit(self.tag, [graph], fronts=[
             {"prompt_id": pid, "number": number, "body": kept},
         ])
         self.scheduler.wake()
-        return web.json_response({"prompt_id": pid, "number": number, "node_errors": {}})
+        return web.json_response({"prompt_id": pid, "number": number,
+                                  "node_errors": node_errors})
+
+    def _validate(self, graph: dict, targets: Any = None):
+        """The server's certain verdict on a prompt, from the snapshot, or None.
+        A refusal here costs no swap; the snapshot's model lists are those of
+        the server's last run, so `"validate": false` on `/prompt` skips it
+        (a model installed since)."""
+        routes = (self.standin.snapshot(self.tag) or {}).get("routes") or {}
+        verdict = validate(graph, routes, targets)
+        if verdict is not None and not verdict.ok:
+            log.info("%s: prompt refused before queueing: %s", self.tag,
+                     verdict.error["details"].replace("\n", "; ") or verdict.error["message"])
+        return verdict
 
     def _convert(self, graph: dict):
         """A saved graph as the prompt the editor would queue, or the answer
@@ -852,6 +875,13 @@ class Front:
         converted = self._convert(graph)
         if isinstance(converted, web.Response):
             return converted
+        if isinstance(body, dict) and body.get("validate") is True:
+            # The answer `/prompt` would give for it, and nothing queued.
+            verdict = self._validate(converted)
+            if verdict is not None and not verdict.ok:
+                return web.json_response({**verdict.body(), "prompt": converted}, status=400)
+            return web.json_response({"prompt": converted, "node_errors":
+                                      verdict.node_errors if verdict is not None else {}})
         return web.json_response({"prompt": converted})
 
     def _cancel(self, pid: str) -> bool:

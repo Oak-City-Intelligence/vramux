@@ -627,6 +627,61 @@ async def test_a_saved_workflow_that_cannot_be_converted_is_refused_naming_the_n
     assert r.arbiter.events == [f"start:{LLM}"]
 
 
+async def test_a_prompt_the_server_would_fail_validating_is_refused_without_a_swap(rig, monkeypatch):
+    from test_validate import GOOD, ROUTES, bad
+    r = await rig()
+    r.standin._keep_snapshot(r.stack, ROUTES)
+    flux = bad(**{"1__unet_name": "flux1-dev.safetensors"})
+    resp = await r.front.post("/prompt", json={"prompt": flux})
+    assert resp.status == 400
+    body = await resp.json()
+    assert body["error"]["type"] == "prompt_outputs_failed_validation"
+    assert body["error"]["message"] == "Prompt outputs failed validation"
+    assert body["node_errors"]["1"]["errors"][0]["details"] == \
+        "unet_name: 'flux1-dev.safetensors' not in (list of length 21)"
+    assert body["node_errors"]["1"]["class_type"] == "UNETLoader"
+    for missing in (bad(**{"2__seed": None}), {"1": GOOD["1"]}):
+        assert (await r.front.post("/api/prompt", json={"prompt": missing})).status == 400
+    assert r.store.all() == [], "nothing queued"
+
+    # A model installed since the snapshot: the client may say so.
+    skipped = await r.front.post("/prompt", json={"prompt": flux, "validate": False})
+    assert skipped.status == 200
+    ok = await (await r.front.post("/prompt", json={"prompt": GOOD})).json()
+    assert ok["node_errors"] == {}
+    assert len(r.store.all()) == 2
+    assert r.arbiter.events == [f"start:{LLM}"], "the card never moved"
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    assert "validate" not in r.fake.bodies[0], "the front's own key stays at the front"
+
+
+async def test_a_saved_workflow_is_validated_on_convert_when_asked(rig):
+    r = await rig()
+    r.standin._keep_snapshot(r.stack, {"/object_info": DEFS, "/models/checkpoints": ["a.safetensors"]})
+    wf = saved()
+    plain = await (await r.front.post("/workflow/convert", json={"workflow": wf})).json()
+    checked = await r.front.post("/workflow/convert", json={"workflow": wf, "validate": True})
+    assert checked.status == 200
+    assert (await checked.json()) == {"prompt": plain["prompt"], "node_errors": {}}
+
+    ckpt = next(n for n in wf["nodes"] if n["type"] == "CheckpointLoader")
+    ckpt["widgets_values"] = ["b.safetensors"]
+    r.standin._keep_snapshot(r.stack, {"/models/checkpoints": ["a.safetensors", "b.safetensors"]})
+    r.standin._keep_snapshot(r.stack, {"/object_info": {**DEFS, "CheckpointLoader": {
+        **DEFS["CheckpointLoader"],
+        "input": {"required": {"ckpt_name": [["a.safetensors"], {}]}}}}})
+    refused = await r.front.post("/workflow/convert", json={"workflow": wf, "validate": True})
+    assert refused.status == 400
+    body = await refused.json()
+    assert body["error"]["type"] == "prompt_outputs_failed_validation"
+    assert body["node_errors"][str(ckpt["id"])]["errors"][0]["type"] == "value_not_in_list"
+    assert body["prompt"][str(ckpt["id"])]["inputs"]["ckpt_name"] == "b.safetensors"
+    queued = await r.front.post("/prompt", json={"prompt": wf})
+    assert queued.status == 400
+    assert r.store.all() == [] and r.arbiter.events == [f"start:{LLM}"]
+
+
 # ---- identity on the front -----------------------------------------------------------
 
 
