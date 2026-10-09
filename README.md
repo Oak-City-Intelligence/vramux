@@ -166,6 +166,9 @@ not defended.
     the client's own `prompt_id` is kept, and the stack is handed the prompt
     under it with the client's `client_id` and `extra_data`, so the id the
     client polls is the one the stack's history and progress messages carry.
+    A prompt that is not in API format (a saved UI workflow, a node with no
+    `class_type`, a class the last snapshot says is not installed) is 400 at
+    once, in the server's own error shape, and never moves the card.
     A prompt the stack refuses lands in that id's history as an error
   - `POST /interrupt {prompt_id}` and `POST /queue {delete: [...]}` or
     `{clear: true}` cancel what has not started; while the stack runs they

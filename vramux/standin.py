@@ -56,7 +56,8 @@ log = logging.getLogger("vramux.standin")
 
 # What a client asks for that only the server knows, kept from each run.
 # `/models` lists folders; each folder's own list is taken after it.
-SNAPSHOT_ROUTES = ("/system_stats", "/object_info", "/embeddings", "/extensions", "/models")
+SNAPSHOT_ROUTES = ("/system_stats", "/object_info", "/embeddings", "/extensions", "/models",
+                   "/node_replacements")
 
 # Per request to the stack: a stall of this long between bytes is an error.
 # No total — an output is as large as it is — so a slow, live transfer is
@@ -500,12 +501,68 @@ def _canonical_uuid(value) -> bool:
         return False
 
 
-def _error(kind: str, message: str, status: int = 400) -> web.Response:
+def _error(kind: str, message: str, status: int = 400, details: Optional[str] = None,
+           extra_info: Optional[dict] = None) -> web.Response:
     """A refusal in the shape the server's own /prompt gives."""
     return web.json_response({
-        "error": {"type": kind, "message": message, "details": message, "extra_info": {}},
+        "error": {"type": kind, "message": message,
+                  "details": message if details is None else details,
+                  "extra_info": extra_info or {}},
         "node_errors": {},
     }, status=status)
+
+
+UI_WORKFLOW = ("this is a UI workflow (saved graph), not an API-format prompt; "
+               "export it with Export (API)")
+
+
+def _refuse_graph(graph: dict, snap: Optional[dict]) -> Optional[web.Response]:
+    """What the server would certainly refuse, refused here, before the card
+    moves for it: a refusal at the flip costs a swap each way and leaves the
+    client polling for a failure it could have been told at once. Anything
+    the server might yet accept is let through."""
+    if "nodes" in graph and "links" in graph:
+        return _error("invalid_prompt", UI_WORKFLOW,
+                      details=f"{UI_WORKFLOW}. The prompt has the top-level keys "
+                              f"{', '.join(sorted(map(str, graph)))}; an API-format prompt "
+                              f"maps each node id to {{class_type, inputs}}.")
+    routes = (snap or {}).get("routes") or {}
+    known = routes.get("/object_info")
+    # The server swaps a node it has a replacement for before it looks the
+    # class up, so an unknown class is refused only when its replacements
+    # are known too.
+    swaps = routes.get("/node_replacements")
+    check = isinstance(known, dict) and bool(known) and isinstance(swaps, dict)
+    for node_id, node in graph.items():
+        if not isinstance(node, dict):
+            return _error("invalid_prompt", f"Node '#{node_id}' is not an object",
+                          details=f"An API-format prompt maps each node id to "
+                                  f"{{class_type, inputs}}; node '#{node_id}' is "
+                                  f"{type(node).__name__}")
+        title = node.get("_meta", {}).get("title") if isinstance(node.get("_meta"), dict) else None
+        if "class_type" not in node:
+            # The server's own words for it.
+            return _error(
+                "missing_node_type",
+                f"Node '{title or f'ID #{node_id}'}' has no class_type. The workflow may be "
+                f"corrupted or a custom node is missing.",
+                details=f"Node ID '#{node_id}'",
+                extra_info={"node_id": node_id, "class_type": None, "node_title": title})
+        class_type = node["class_type"]
+        if not isinstance(class_type, str):
+            return _error("invalid_prompt", f"Node '#{node_id}' has a class_type that is not a string",
+                          details=f"Node ID '#{node_id}'")
+        if "inputs" in node and not isinstance(node["inputs"], dict):
+            return _error("invalid_prompt", f"Node '#{node_id}' has inputs that are not an object",
+                          details=f"Node ID '#{node_id}'")
+        if check and class_type not in known and class_type not in swaps:
+            return _error(
+                "missing_node_type",
+                f"Node '{title or class_type}' not found. The custom node may not be installed.",
+                details=f"Node ID '#{node_id}'",
+                extra_info={"node_id": node_id, "class_type": class_type,
+                            "node_title": title or class_type})
+    return None
 
 
 class Front:
@@ -718,6 +775,9 @@ class Front:
         graph = body.get("prompt")
         if not isinstance(graph, dict) or not graph:
             return _error("no_prompt", "No prompt provided")
+        refused = _refuse_graph(graph, self.standin.snapshot(self.tag))
+        if refused is not None:
+            return refused
         pid = body.get("prompt_id")
         if pid is None:
             pid = str(uuid.uuid4())

@@ -281,6 +281,57 @@ async def test_a_prompt_while_stopped_is_queued_and_its_id_runs_end_to_end(rig, 
     assert list(await (await r.front.get("/history?max_items=1")).json()) == [MINE_ID]
 
 
+UI_GRAPH = {"config": {}, "extra": {}, "groups": [], "id": "a1", "last_link_id": 1,
+            "last_node_id": 9, "links": [[1, 3, 0, 9, 0, "IMAGE"]], "revision": 0, "version": 0.4,
+            "nodes": [{"id": 3, "type": "KSampler"}, {"id": 9, "type": "SaveImage"}]}
+
+
+async def test_a_prompt_the_server_would_refuse_is_refused_at_once_and_queues_nothing(rig):
+    r = await rig()
+    for path in ("/prompt", "/api/prompt"):
+        resp = await r.front.post(path, json={"prompt": UI_GRAPH})
+        assert resp.status == 400
+        body = await resp.json()
+        assert body["node_errors"] == {} and body["error"]["type"] == "invalid_prompt"
+        assert body["error"]["extra_info"] == {}
+        for key in ("message", "details"):
+            assert "UI workflow (saved graph), not an API-format prompt" in body["error"][key]
+            assert "Export (API)" in body["error"][key]
+
+    no_class = await (await r.front.post("/prompt", json={"prompt": {
+        "3": {"inputs": {}, "_meta": {"title": "Sampler"}}}})).json()
+    assert no_class["error"] == {
+        "type": "missing_node_type",
+        "message": "Node 'Sampler' has no class_type. The workflow may be corrupted or a "
+                   "custom node is missing.",
+        "details": "Node ID '#3'",
+        "extra_info": {"node_id": "3", "class_type": None, "node_title": "Sampler"}}
+    for bad in ({"3": 7}, {"3": {"class_type": 7, "inputs": {}}},
+                {"3": {"class_type": "KSampler", "inputs": [1]}}):
+        resp = await r.front.post("/prompt", json={"prompt": bad})
+        assert resp.status == 400 and (await resp.json())["error"]["type"] == "invalid_prompt"
+
+    # An unknown class: let through until both what is installed and what
+    # the server would swap in for it are known.
+    odd = {"5": {"class_type": "Gone", "inputs": {}}, **GRAPH}
+    assert (await r.front.post("/prompt", json={"prompt": odd})).status == 200
+    r.standin._keep_snapshot(r.stack, {"/object_info": {"KSampler": {}, "SaveImage": {}},
+                                       "/node_replacements": {"Old": [{}]}})
+    missing = await r.front.post("/prompt", json={"prompt": odd})
+    assert missing.status == 400
+    assert (await missing.json()) == {"error": {
+        "type": "missing_node_type",
+        "message": "Node 'Gone' not found. The custom node may not be installed.",
+        "details": "Node ID '#5'",
+        "extra_info": {"node_id": "5", "class_type": "Gone", "node_title": "Gone"}},
+        "node_errors": {}}
+    swapped = {"5": {"class_type": "Old", "inputs": {}}, **GRAPH}
+    assert (await r.front.post("/prompt", json={"prompt": swapped})).status == 200
+
+    assert len(r.store.all()) == 2, "only what the server might accept was queued"
+    assert r.arbiter.events == [f"start:{LLM}"], "the card never moved"
+
+
 async def test_one_flip_runs_the_batch_and_stops_the_stack_after(rig, monkeypatch, caplog):
     r = await rig()
     caplog.set_level(logging.INFO)

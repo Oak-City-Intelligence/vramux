@@ -5,6 +5,7 @@ The image stack is at its front address, for example `http://127.0.0.1:8188`
 HTTP API there, exactly as the server documents it:
 
 - `POST /prompt` with `{"prompt": <API-format workflow>}`: answers `{prompt_id, number, node_errors}` at once
+  (a saved UI workflow is refused with 400 at once: export it with Export (API))
 - `GET /history/{prompt_id}`: empty `{}` until the prompt finishes
 - `GET /view?filename=...&subfolder=...&type=output`: the finished file
 - `POST /upload/image` (multipart, field `image`): an input image
