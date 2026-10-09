@@ -611,6 +611,14 @@ class Scheduler:
             self.store.mark_failed(job, wf, text)
             return
         wf.prompt_id = str(body["prompt_id"])
+        if wf.front_id and wf.prompt_id != wf.front_id:
+            # A server that does not honour a client's prompt_id. The front
+            # still answers under the id it handed out; the stack's own
+            # history and progress messages will carry this one instead.
+            log.error("job %s workflow %d: %s ignored the prompt id %s and queued it as %s; "
+                      "the front maps one to the other, but the stack's own history and "
+                      "socket messages will not match what the client was told",
+                      job.id, wf.index, spec.tag, wf.front_id, wf.prompt_id)
         self._submitted.add(wf.prompt_id)
         self.store.changed()
         log.info("job %s workflow %d submitted to %s as %s",

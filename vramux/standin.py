@@ -483,6 +483,13 @@ class StandIn:
 # ---- the front ----------------------------------------------------------------
 
 
+def _canonical_uuid(value) -> bool:
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
 def _error(kind: str, message: str, status: int = 400) -> web.Response:
     """A refusal in the shape the server's own /prompt gives."""
     return web.json_response({
@@ -704,8 +711,12 @@ class Front:
         pid = body.get("prompt_id")
         if pid is None:
             pid = str(uuid.uuid4())
-        elif not isinstance(pid, str) or not pid or self.store.find_prompt(self.tag, pid):
-            return _error("invalid_prompt", "prompt_id must be a string not already used")
+        elif not _canonical_uuid(pid):
+            # As the server itself requires: it compares ids verbatim
+            # everywhere, and refuses any other spelling.
+            return _error("invalid_prompt_id", "prompt_id must be a valid UUID")
+        elif self.store.find_prompt(self.tag, pid):
+            return _error("invalid_prompt_id", "prompt_id is already in use")
         number = self.store.next_number()
         kept = {k: v for k, v in body.items() if k not in ("prompt", "prompt_id", "number", "front")}
         self.store.submit(self.tag, [graph], fronts=[

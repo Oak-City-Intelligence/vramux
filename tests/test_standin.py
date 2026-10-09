@@ -29,6 +29,7 @@ from test_residency import spec
 from test_scheduler import STACK, FakeStack, Reg, StackArbiter, stack_spec, until
 
 LLM = "llm:27b"
+MINE_ID = "0b6c1f0e-5a1d-4c55-9a1e-6f3d2c1b0a99"
 GRAPH = {"3": {"class_type": "KSampler", "inputs": {}}, "9": {"class_type": "SaveImage", "inputs": {}}}
 
 
@@ -83,7 +84,7 @@ class FrontStack(FakeStack):
                 {"error": {"message": "Prompt outputs failed validation"},
                  "node_errors": {"3": "bad"}}, status=400,
             )
-        pid = body.get("prompt_id") or f"p{n}"
+        pid = (None if getattr(self, "ignore_ids", False) else body.get("prompt_id")) or f"p{n}"
         self.order.append(("prompt", pid))
         self.extra[pid] = dict(body.get("extra_data") or {})
         self.queue.append([n, pid])
@@ -245,26 +246,29 @@ async def test_a_prompt_while_stopped_is_queued_and_its_id_runs_end_to_end(rig, 
     first = await (await r.front.post("/prompt", json={
         "prompt": GRAPH, "client_id": "agent-1", "extra_data": {"note": "x"}})).json()
     second = await (await r.front.post("/api/prompt", json={
-        "prompt": GRAPH, "prompt_id": "mine-2"})).json()
+        "prompt": GRAPH, "prompt_id": MINE_ID})).json()
     assert set(first) == {"prompt_id", "number", "node_errors"} and first["node_errors"] == {}
-    assert second["prompt_id"] == "mine-2" and second["number"] == first["number"] + 1
-    dup = await r.front.post("/prompt", json={"prompt": GRAPH, "prompt_id": "mine-2"})
+    assert second["prompt_id"] == MINE_ID and second["number"] == first["number"] + 1
+    dup = await r.front.post("/prompt", json={"prompt": GRAPH, "prompt_id": MINE_ID})
     assert dup.status == 400
+    for bad in ("mine-2", MINE_ID.upper(), 7):
+        resp = await r.front.post("/prompt", json={"prompt": GRAPH, "prompt_id": bad})
+        assert resp.status == 400 and (await resp.json())["error"]["type"] == "invalid_prompt_id"
     empty = await r.front.post("/prompt", json={"client_id": "a"})
     assert empty.status == 400 and (await empty.json())["error"]["type"] == "no_prompt"
 
     queue = await (await r.front.get("/queue")).json()
-    assert [row[1] for row in queue["queue_pending"]] == [first["prompt_id"], "mine-2"]
+    assert [row[1] for row in queue["queue_pending"]] == [first["prompt_id"], MINE_ID]
     assert queue["queue_pending"][0][3] == {"note": "x", "client_id": "agent-1"}
     assert r.arbiter.events == [f"start:{LLM}"], "queued, nothing moved"
 
     flip_now(r, monkeypatch)
     await stopped_after_render(r)
     # The stack was handed the same ids and the client's own fields.
-    assert [b["prompt_id"] for b in r.fake.bodies] == [first["prompt_id"], "mine-2"]
+    assert [b["prompt_id"] for b in r.fake.bodies] == [first["prompt_id"], MINE_ID]
     assert r.fake.bodies[0]["client_id"] == "agent-1"
     assert r.fake.bodies[0]["extra_data"]["note"] == "x"
-    assert set(r.fake.history) == {first["prompt_id"], "mine-2"}
+    assert set(r.fake.history) == {first["prompt_id"], MINE_ID}
 
     assert (await (await r.front.get("/queue")).json())["queue_pending"] == []
     one = await (await r.front.get(f"/history/{first['prompt_id']}")).json()
@@ -273,8 +277,8 @@ async def test_a_prompt_while_stopped_is_queued_and_its_id_runs_end_to_end(rig, 
     assert entry["outputs"]["9"]["images"][0]["filename"] == f"{first['prompt_id']}.png"
     assert entry["prompt"][1] == first["prompt_id"]
     every = await (await r.front.get("/api/history")).json()
-    assert list(every) == [first["prompt_id"], "mine-2"]
-    assert list(await (await r.front.get("/history?max_items=1")).json()) == ["mine-2"]
+    assert list(every) == [first["prompt_id"], MINE_ID]
+    assert list(await (await r.front.get("/history?max_items=1")).json()) == [MINE_ID]
 
 
 async def test_one_flip_runs_the_batch_and_stops_the_stack_after(rig, monkeypatch, caplog):
@@ -640,3 +644,17 @@ async def test_forgetting_a_job_removes_its_copies_off_the_event_loop(rig, monke
     r.standin.forget_job(job)
     await until(lambda: seen)
     assert seen == [False] and not copy.exists()
+
+
+async def test_a_server_that_ignores_the_prompt_id_is_mapped_and_logged(rig, monkeypatch, caplog):
+    r = await rig()
+    r.fake.ignore_ids = True
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    with caplog.at_level(logging.ERROR, logger="vramux.scheduler"):
+        flip_now(r, monkeypatch)
+        await stopped_after_render(r)
+    assert set(r.fake.history) == {"p0"}
+    assert f"ignored the prompt id {pid} and queued it as p0" in caplog.text
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["status"]["status_str"] == "success"
+    assert (await r.front.get("/view?filename=p0.png&type=output")).status == 200

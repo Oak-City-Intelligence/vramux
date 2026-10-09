@@ -108,7 +108,7 @@ def _handler(fake: Fake, role: str):
             return self.vramux(user, method, path, raw)
 
         def refuse(self):
-            self.send(403, {"error": f"{STACK} is not available to this caller"})
+            self.send(404, {"error": f"model '{STACK}' not found"})
 
         def front(self, user, method, path, raw):
             if not fake.allowed(user):
