@@ -179,15 +179,57 @@ def default_workflow(checkpoint: str, seed: int) -> dict:
     }
 
 
-def pick_checkpoint(front: str):
-    """The first checkpoint the front lists (answered from its snapshot)."""
-    status, raw = http("GET", f"{front}/object_info/CheckpointLoaderSimple", timeout=30)
+def zimage_workflow(unet: str, clip: str, vae: str, seed: int) -> dict:
+    """The same tiny graph on Z-Image Turbo: 512 px, 8 steps, cfg 1."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "8": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "lumina2"}},
+        "9": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
+        "10": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
+        "2": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": "a red cube on a table, studio light", "clip": ["8", 0]}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["8", 0]}},
+        "4": {"class_type": "EmptySD3LatentImage",
+              "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+        "5": {"class_type": "KSampler", "inputs": {
+            "model": ["10", 0], "positive": ["2", 0], "negative": ["3", 0],
+            "latent_image": ["4", 0], "seed": seed, "steps": 8, "cfg": 1.0,
+            "sampler_name": "res_multistep", "scheduler": "simple", "denoise": 1.0}},
+        "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["9", 0]}},
+        "7": {"class_type": "SaveImage",
+              "inputs": {"images": ["6", 0], "filename_prefix": "standin_proof"}},
+    }
+
+
+def node_choices(front: str, node: str, field: str) -> list:
+    """The values a loader node offers (answered from the front's snapshot)."""
+    status, raw = http("GET", f"{front}/object_info/{node}", timeout=30)
     info = jbody(raw) if status == 200 else None
     try:
-        names = info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
-        return names[0] if names else None
+        names = info[node]["input"]["required"][field][0]
+        return [n for n in names if isinstance(n, str)]
     except Exception:
-        return None
+        return []
+
+
+def pick_checkpoint(front: str):
+    """The first checkpoint the front lists (answered from its snapshot)."""
+    names = node_choices(front, "CheckpointLoaderSimple", "ckpt_name")
+    return names[0] if names else None
+
+
+def pick_zimage(front: str):
+    """(unet, clip, vae) for Z-Image Turbo when the front lists all three, else None.
+
+    Preferred over a checkpoint: a checkpoints folder can hold files that are not
+    txt2img checkpoints at all (a tagger, an upscaler), and the first of them
+    fails at load; Z-Image Turbo's three files are unambiguous."""
+    def first(names: list, pattern: str):
+        return next((n for n in names if re.search(pattern, n, re.I)), None)
+    unet = first(node_choices(front, "UNETLoader", "unet_name"), r"(^|/)z_image_turbo[^/]*\.safetensors$")
+    clip = first(node_choices(front, "CLIPLoader", "clip_name"), r"(^|/)qwen_3_4b[^/]*\.safetensors$")
+    vae = first(node_choices(front, "VAELoader", "vae_name"), r"(^|/)ae\.safetensors$")
+    return (unet, clip, vae) if unet and clip and vae else None
 
 
 def multipart(field: str, filename: str, data: bytes, extra: dict):
@@ -273,11 +315,17 @@ def phase2(args, c: Checks, out: dict) -> None:
     if args.workflow_json is not None:
         graph = args.workflow_json
     else:
-        ckpt = args.checkpoint or pick_checkpoint(args.front)
-        if not c.check(bool(ckpt), "a checkpoint to render with",
-                       "pass --checkpoint or --workflow"):
-            return
-        graph = default_workflow(ckpt, seed=int(time.time()) % 100000)
+        seed = int(time.time()) % 100000
+        zimage = None if args.checkpoint else pick_zimage(args.front)
+        if zimage:
+            c.check(True, "a model to render with", "Z-Image Turbo: " + ", ".join(zimage))
+            graph = zimage_workflow(*zimage, seed=seed)
+        else:
+            ckpt = args.checkpoint or pick_checkpoint(args.front)
+            if not c.check(bool(ckpt), "a model to render with",
+                           "pass --checkpoint or --workflow"):
+                return
+            graph = default_workflow(ckpt, seed=seed)
     client_id = uuid.uuid4().hex
     status, raw = http("POST", f"{args.front}/prompt",
                        {"prompt": graph, "client_id": client_id}, timeout=60)
@@ -500,7 +548,11 @@ def probe_refusals(args, c: Checks) -> None:
 # ---- driving ----------------------------------------------------------------------
 
 def readable_copy(path: str, keep: list) -> str:
-    fd, tmp = tempfile.mkstemp(prefix="standin-proof-", suffix=os.path.splitext(path)[1])
+    # /tmp, not $TMPDIR: the copy is for another user, and a per-user TMPDIR
+    # (pam_tmpdir, a session scratch) is one they cannot enter.
+    shared = "/tmp" if os.path.isdir("/tmp") else None
+    fd, tmp = tempfile.mkstemp(prefix="standin-proof-", suffix=os.path.splitext(path)[1],
+                               dir=shared)
     os.close(fd)
     shutil.copyfile(path, tmp)
     os.chmod(tmp, 0o644)
@@ -601,9 +653,10 @@ def parse(argv=None):
     p.add_argument("--stack-tag", help="the vramux tag of the fronted stack")
     p.add_argument("--chat-model", default="qwen3.5:9b", help="a small chat model")
     p.add_argument("--workflow", help="an API-format workflow json (default: a built-in "
-                                      "512 px, 4-step txt2img)")
-    p.add_argument("--checkpoint", help="checkpoint for the built-in workflow (default: the "
-                                        "first the front lists)")
+                                      "512 px txt2img on Z-Image Turbo when the front lists "
+                                      "it, else on the first checkpoint)")
+    p.add_argument("--checkpoint", help="render the built-in workflow on this checkpoint "
+                                        "instead of Z-Image Turbo")
     p.add_argument("--log-cmd", default=DEFAULT_LOG_CMD,
                    help="prints vramux's log between {since} and {until} (epoch seconds; "
                         "{ts} = {since}). Default: %(default)s")
