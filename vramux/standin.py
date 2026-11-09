@@ -794,7 +794,8 @@ class Front:
         if found is None:
             log.info("%s: prompt refused (HTTP %d) from %s", self.tag, resp.status, who)
             return
-        log.info("%s: prompt %s (job %s) from %s", self.tag, pid, found[0].id, who)
+        how = ", converted from a saved graph" if request.get("saved_graph") else ""
+        log.info("%s: prompt %s (job %s%s) from %s", self.tag, pid, found[0].id, how, who)
 
     async def post_prompt(self, request: web.Request) -> web.Response:
         try:
@@ -811,6 +812,7 @@ class Front:
             if isinstance(converted, web.Response):
                 return converted
             graph = converted
+            request["saved_graph"] = True
         refused = _refuse_graph(graph, self.standin.snapshot(self.tag))
         if refused is not None:
             return refused

@@ -21,8 +21,12 @@ export step by step:
 * a muted node (mode 2) is dropped with what it fed; a bypassed node (mode
   4) is dropped and what it fed is joined to its input of the matching type;
 * subgraphs are flattened, inner nodes numbered `outer:inner` as the editor
-  numbers them, values set on the subgraph node passed to the inner widgets
-  they stand for.
+  numbers them (an inner id already taken renumbered as it renumbers it on
+  load), values set on the subgraph node passed to the inner widgets they
+  stand for;
+* the few custom-node scripts that reshape widgets on nodes in common use
+  are followed where their result is certain (Video Helper Suite's format
+  widgets and timestamps), and refused by name where it is not.
 
 What cannot be converted exactly is refused with `Refused`, which names the
 node: a node the server does not have, a widget kind this module does not
@@ -60,7 +64,17 @@ SET_NODE, GET_NODE = "SetNode", "GetNode"
 REWORKED = frozenset({
     "Load3D", "Load3DAdvanced", "Load3DAnimation", "Preview3D", "Preview3DAnimation",
     "SaveGLB", "WebcamCapture", "CustomCombo",
+    # Video Helper Suite: a counter widget its script adds, and a node its
+    # script makes virtual.
+    "VHS_BatchManager", "VHS_SelectLatest",
 })
+
+# Video Helper Suite saves its nodes' values by name ({name: value}) and
+# restores them by name; a `format` combo that carries `formats` adds the
+# chosen format's widgets right after itself.
+VHS_PREFIX = "VHS_"
+# Old names its script still reads a value under.
+VHS_RENAMED = {"VHS_VideoCombine": {"save_output": "save_image"}}
 
 # Save nodes whose `filename_prefix` the editor runs its %...% replacement on.
 SAVE_NODES = frozenset({
@@ -68,6 +82,7 @@ SAVE_NODES = frozenset({
     "SaveWEBM", "SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioAdvanced", "SaveGLB",
     "Save3DAdvanced", "SaveGaussianSplat", "SavePointCloud", "SaveAnimatedPNG", "CLIPSave",
     "VAESave", "ModelSave", "LoraSave", "SaveLatent",
+    "VHS_VideoCombine",
 })
 
 # Widget kinds the editor has that this module does not model. An input of
@@ -81,6 +96,9 @@ UNMODELLED_WIDGETS = frozenset({
 # Audio nodes the editor gives a player (a widget it never saves or sends).
 _AUDIO_UI = frozenset({"LoadAudio", "SaveAudio", "PreviewAudio", "SaveAudioMP3",
                        "SaveAudioOpus", "SaveAudioAdvanced"})
+
+# Widgets the editor shows but neither saves nor sends.
+_DISPLAY_ONLY = frozenset({"AUDIO_UI", "RESOLUTION_PREVIEW"})
 
 _UNSET = object()   # a widget with no value: the editor leaves the key out
 
@@ -212,7 +230,7 @@ def _control(opts: Dict[str, Any], default: str, combo: bool) -> List[Widget]:
 def _is_widget_type(kind: str) -> bool:
     return kind in ("INT", "FLOAT", "BOOLEAN", "STRING", "COMBO", "IMAGEUPLOAD", "AUDIOUPLOAD",
                     "AUDIO_UI", "RESOLUTION_PREVIEW", "IMAGECOMPARE",
-                    "COMFY_DYNAMICCOMBO_V3") or kind in UNMODELLED_WIDGETS
+                    "COMFY_DYNAMICCOMBO_V3", "VHSTIMESTAMP") or kind in UNMODELLED_WIDGETS
 
 
 def make_widgets(spec: dict) -> List[Widget]:
@@ -225,6 +243,15 @@ def make_widgets(spec: dict) -> List[Widget]:
     if kind in UNMODELLED_WIDGETS:
         raise _Bad(f"input '{name}' has a widget of type {kind}, which this converter does "
                    f"not model")
+    if opts.get("widgetType") and not _is_widget_type(kind):
+        # A widget type a custom node's script registers: its value and how
+        # it is sent are that script's.
+        raise _Bad(f"input '{name}' has a widget of type {kind}, which a custom script "
+                   f"registers and this converter does not model")
+    if kind == "VHSTIMESTAMP":
+        # Video Helper Suite's timestamp: a number, kept as restored.
+        return [Widget(name, opts.get("default") if opts.get("default") is not None else 0,
+                       kind="timestamp", spec=spec)]
     if kind == "INT":
         w = Widget(name, opts.get("default") if opts.get("default") is not None else 0,
                    kind="int", spec=spec)
@@ -259,6 +286,12 @@ def make_widgets(spec: dict) -> List[Widget]:
             default = "Loading..."
         else:
             default = _UNSET
+        formats = opts.get("formats")
+        if isinstance(formats, dict) and formats \
+                and all(isinstance(v, list) for v in formats.values()):
+            # Video Helper Suite: choosing a format adds its widgets after it.
+            w = Widget(name, default, kind="formatcombo", spec=spec)
+            return [w] + _format_children(w)
         w = Widget(name, default, kind="combo", spec=spec)
         cag = opts.get("control_after_generate")
         if cag:
@@ -309,6 +342,26 @@ def _dyn_children(combo: Widget) -> List[Widget]:
     return out
 
 
+def _format_children(combo: Widget) -> List[Widget]:
+    """The widgets Video Helper Suite adds after its `format` combo for the
+    format chosen: each built as the editor builds a widget of that type."""
+    chosen = combo.spec["opts"]["formats"].get(combo.value) \
+        if isinstance(combo.value, str) else None
+    out: List[Widget] = []
+    for wdef in chosen or []:
+        if not isinstance(wdef, list) or len(wdef) < 2 or not isinstance(wdef[0], str):
+            raise _Bad(f"input '{combo.name}' has a format widget this converter cannot read")
+        made = make_widgets(_spec(wdef[0], wdef[1:], False))
+        if len(made) != 1:
+            # Its script keeps the last widget the type made, which a widget
+            # with a control after it would not be.
+            raise _Bad(f"input '{combo.name}': format widget '{wdef[0]}' is not one plain "
+                       f"widget, which this converter does not model")
+        made[0].group = combo.name
+        out.append(made[0])
+    return out
+
+
 def _in_group(widget: Widget, combo: str) -> bool:
     return widget.name.startswith(combo + ".")
 
@@ -349,6 +402,9 @@ def _set(widgets: List[Widget], i: int, value: Any) -> None:
         # files it saved show.
         rest = [x for x in widgets[i + 1:] if not _in_group(x, w.name)]
         widgets[i + 1:] = _dyn_children(w) + rest
+    elif w.kind == "formatcombo":
+        rest = [x for x in widgets[i + 1:] if x.group != w.name]
+        widgets[i + 1:] = _format_children(w) + rest
 
 
 def _migrate(widgets: List[Widget], values: list, flat_specs: List[dict]) -> list:
@@ -440,6 +496,106 @@ def _key(node_id: Any) -> str:
     return str(node_id)
 
 
+def _numeric_id(node_id: Any) -> Optional[int]:
+    """A node id as the integer the editor reads it as, or None."""
+    if isinstance(node_id, bool):
+        return None
+    if isinstance(node_id, int):
+        return node_id
+    if isinstance(node_id, float) and node_id.is_integer():
+        return int(node_id)
+    if isinstance(node_id, str) and re.fullmatch(r"-?(0|[1-9][0-9]*)", node_id):
+        return int(node_id)
+    return None
+
+
+def dedupe_subgraph_ids(wf: dict, subs: List[dict],
+                        root_nodes: list) -> Tuple[List[dict], list]:
+    """Renumber inner nodes whose ids are already taken, as the editor does
+    when it loads a graph: an inner id that a root node or an earlier
+    subgraph's node already has is given the next free id after the graph's
+    last node id, and the subgraph's links, promoted widgets and every
+    `proxyWidgets` naming it follow. Inputs are not changed; copies are
+    returned."""
+    import copy
+
+    subs = copy.deepcopy(subs)
+    root_nodes = copy.deepcopy(root_nodes)
+    last = 0
+    state = wf.get("state")
+    if wf.get("version") != 0.4 and isinstance(state, dict) \
+            and isinstance(state.get("lastNodeId"), (int, float)):
+        last = max(last, int(state["lastNodeId"]))
+    if "last_node_id" in wf:
+        # Copied onto the graph as a field after the state, so it wins.
+        value = wf["last_node_id"]
+        last = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) \
+            else 0
+    used_ids = {n["id"] for n in root_nodes
+                if isinstance(n, dict) and isinstance(n.get("id"), int)
+                and not isinstance(n.get("id"), bool)}
+    used_keys = {_key(i) for i in used_ids}
+    remaps: Dict[str, Dict[str, Any]] = {}
+    for sub in subs:
+        remap: Dict[str, Any] = {}
+        for node in sub.get("nodes") or []:
+            if not isinstance(node, dict) or "id" not in node:
+                continue
+            key = _key(node["id"])
+            number = _numeric_id(node["id"])
+            if number is not None and _key(number) != key:
+                number = None
+            if key in used_keys:
+                while True:
+                    last += 1
+                    if last > 100_000_000:
+                        raise Refused(None, None, None, "node id space exhausted")
+                    if last not in used_ids:
+                        break
+                remap[key] = last
+                node["id"] = last
+                used_ids.add(last)
+                used_keys.add(_key(last))
+            else:
+                used_keys.add(key)
+                if number is not None:
+                    used_ids.add(number)
+                    last = max(last, number)
+        if not remap:
+            continue
+        remaps[sub.get("id")] = remap
+        for link in sub.get("links") or []:
+            if isinstance(link, dict):
+                for end in ("origin_id", "target_id"):
+                    if _key(link.get(end)) in remap:
+                        link[end] = remap[_key(link.get(end))]
+            elif isinstance(link, list) and len(link) >= 5:
+                for end in (1, 3):
+                    if _key(link[end]) in remap:
+                        link[end] = remap[_key(link[end])]
+        for exposed in sub.get("widgets") or []:
+            if isinstance(exposed, dict) and _key(exposed.get("id")) in remap:
+                exposed["id"] = remap[_key(exposed["id"])]
+
+    def patch_proxies(nodes: list) -> None:
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("type") not in remaps:
+                continue
+            remap = remaps[node["type"]]
+            props = node.get("properties")
+            proxies = props.get("proxyWidgets") if isinstance(props, dict) else None
+            if not isinstance(proxies, list):
+                continue
+            for entry in proxies:
+                if isinstance(entry, list) and entry and _key(entry[0]) in remap:
+                    entry[0] = _key(remap[_key(entry[0])])
+
+    for sub in subs:
+        patch_proxies(sub.get("nodes") or [])
+    patch_proxies(root_nodes)
+    return subs, root_nodes
+
+
 class Converter:
     def __init__(self, workflow: dict, object_info: dict,
                  now: Optional[datetime.datetime] = None) -> None:
@@ -462,12 +618,16 @@ class Converter:
             raise Refused(None, None, None, "it uses legacy group nodes, which this converter "
                           "does not expand; convert them to subgraphs and save again")
         definitions = wf.get("definitions") if isinstance(wf.get("definitions"), dict) else {}
-        for sub in definitions.get("subgraphs") or []:
-            if isinstance(sub, dict) and sub.get("id"):
+        subs = [s for s in definitions.get("subgraphs") or [] if isinstance(s, dict)]
+        root_nodes = wf.get("nodes") or []
+        if subs:
+            subs, root_nodes = dedupe_subgraph_ids(wf, subs, root_nodes)
+        for sub in subs:
+            if sub.get("id"):
                 self.subdefs[sub["id"]] = sub
         for sub_id, sub in self.subdefs.items():
             self.subgraphs[sub_id] = Graph(sub.get("nodes") or [], sub.get("links") or [], sub)
-        root = Graph(wf.get("nodes") or [], wf.get("links") or [])
+        root = Graph(root_nodes, wf.get("links") or [])
         # Inner nodes are built before the graphs that hold them: a subgraph
         # node's promoted widgets start from its inner widgets' values.
         built: set = set()
@@ -559,9 +719,18 @@ class Converter:
         widgets: List[Widget] = []
         for spec in specs:
             widgets += make_widgets(spec)
-        given, places = assign_values(widgets, node.raw.get("widgets_values"), flat)
+        values = node.raw.get("widgets_values")
+        if kind.startswith(VHS_PREFIX):
+            values = self._vhs_values(node, values)
+        elif any(w.kind == "formatcombo" for w in widgets):
+            raise node.refuse("its format widgets are added by a script this converter "
+                              "does not know")
+        given, places = assign_values(widgets, values, flat)
         custom = str(definition.get("python_module") or "").startswith("custom_nodes")
-        if custom and given != places and not isinstance(node.raw.get("widgets_values"), dict):
+        if custom and given > places and not isinstance(values, dict):
+            # More values than the definition has places for: its own scripts
+            # add widgets. Fewer is a definition that grew since the save,
+            # which the editor fills with defaults, as is done here.
             raise node.refuse(
                 f"it was saved with {given} widget value(s) where its definition has {places}; "
                 f"its own scripts may add widgets this converter cannot see")
@@ -582,6 +751,10 @@ class Converter:
             if spec is not None and spec["type"] not in ("COMFY_MATCHTYPE_V3",):
                 typ = spec["type"] if spec["type"] != "COMBO" else "COMBO"
             is_widget = s["name"] in widget_names
+            if s.get("widget") and not is_widget and spec is not None \
+                    and spec["type"] in _DISPLAY_ONLY:
+                # A player or preview an older editor kept as a slot.
+                continue
             if s.get("widget") and not is_widget and not (shims and s["name"].startswith(shims)):
                 raise node.refuse(f"input '{s['name']}' is saved as a widget this converter "
                                   f"does not know")
@@ -608,6 +781,25 @@ class Converter:
                 typ = saved_out[i].get("type", "*") if i < len(saved_out) else "*"
             node.outputs.append(typ)
         node.outputs += [o.get("type") for o in saved_out[len(outputs):]]
+
+    @staticmethod
+    def _vhs_values(node: Node, values: Any) -> Any:
+        """Video Helper Suite's own restore: values by name, an old name read
+        for a renamed widget. Its older saves (values by position, the
+        retired force_size) go through migrations not modelled here."""
+        if values is None or values == []:
+            return values
+        if not isinstance(values, dict):
+            raise node.refuse("its values were saved by position, by an older version of its "
+                              "scripts; open it in a current editor and save it again")
+        if "force_size" in values:
+            raise node.refuse("it carries the retired force_size value, which its scripts "
+                              "migrate; open it in a current editor and save it again")
+        values = dict(values)
+        for name, old in VHS_RENAMED.get(node.type, {}).items():
+            if name not in values and old in values:
+                values[name] = values[old]
+        return values
 
     def _build_instance(self, node: Node, saved: List[dict]) -> None:
         sub = self.subdefs[node.type]
@@ -708,6 +900,11 @@ class Converter:
                     widget = target.widget(slot.widget)
                     if widget is None:
                         continue
+                    owner = target.widget(widget.group) if widget.group else None
+                    if owner is not None and owner.kind == "formatcombo":
+                        raise node.refuse(f"it feeds '{widget.name}', a widget the node's own "
+                                          f"script adds after it loads, which the editor does "
+                                          f"not bind a primitive to reliably")
                     widget.value = _after_set(target, widget, value)
 
     # ---- export ---------------------------------------------------------------------

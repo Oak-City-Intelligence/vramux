@@ -88,7 +88,8 @@ async def test_no_state_file_means_memory_only(tmp_path):
     b = broker()
     await b.acquire(mb=4000, owner="batch", ttl=60)
     await b.close()
-    assert list(tmp_path.iterdir()) == []
+    # conftest's isolation fixture owns tmp_path/isolated; nothing else may appear
+    assert [p.name for p in tmp_path.iterdir() if p.name != "isolated"] == []
 
 
 # ---- shutdown ---------------------------------------------------------------
