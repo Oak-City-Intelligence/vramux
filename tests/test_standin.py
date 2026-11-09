@@ -884,3 +884,12 @@ async def test_every_prompt_and_conversion_logs_who_sent_it_and_the_job_keeps_th
     r.caller.uid = None
     await r.front.post("/workflow/convert", json=saved())
     assert f"{STACK}: workflow convert (HTTP 503, nothing queued) from uid unknown" in caplog.text
+
+    # A saved graph says so: whether agents send them is then on the record.
+    r.standin._keep_snapshot(r.stack, {"/object_info": DEFS})
+    r.caller.uid = me
+    sent = await (await r.front.post("/prompt", json={"prompt": saved(),
+                                                      "validate": False})).json()
+    job = r.store.find_prompt(STACK, sent["prompt_id"])[0]
+    assert (f"{STACK}: prompt {sent['prompt_id']} (job {job.id}, converted from a saved "
+            f"graph) from uid {me} ({name})") in caplog.text
