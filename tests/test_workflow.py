@@ -330,3 +330,110 @@ def test_a_bypassed_node_feeding_an_untyped_input_passes_on_its_input_that_fits_
     ], [[1, 1, 0, 2, 0, "LATENT"], [2, 4, 0, 2, 1, "IMAGE"], [3, 2, 1, 3, 0, "LATENT"]])
     # Input 1 (IMAGE) does not fit output 1 (LATENT); the first input that does is taken.
     assert convert(wf, defs)["3"]["inputs"] == {"x": ["1", 0]}
+
+
+def test_inner_ids_a_root_node_already_has_are_renumbered_as_the_editor_does():
+    """The editor gives an inner node whose id is taken the next free id after
+    the graph's last node id, when it loads the graph, before it exports."""
+    wf = subgraph_workflow()
+    save = wf["nodes"][5]
+    save["id"] = 4                                    # the inner latent's id
+    wf["links"][-1][3] = 4
+    wf["nodes"][2]["properties"]["proxyWidgets"] = [["-1", "steps"], ["4", "width"]]
+    wf["nodes"][2]["widgets_values"] = []
+    prompt = convert(wf, DEFS)
+    assert set(prompt) == {"1", "2", "10:3", "10:12", "11:3", "11:12", "5", "4"}
+    assert prompt["10:3"]["inputs"]["latent"] == ["10:12", 0]
+    assert prompt["4"]["class_type"] == "SaveImage"
+    assert wf["definitions"]["subgraphs"][0]["nodes"][1]["id"] == 4, "the input is not changed"
+
+
+VHS_DEFS = {
+    **DEFS,
+    "VHS_VideoCombine": {
+        "input": {"required": {
+            "images": ["IMAGE"], "frame_rate": ["FLOAT", {"default": 8, "min": 1, "step": 1}],
+            "filename_prefix": ["STRING", {"default": "AnimateDiff"}],
+            "format": [["image/gif", "video/h264-mp4"], {"formats": {
+                "video/h264-mp4": [["pix_fmt", ["yuv420p", "yuv420p10le"]],
+                                   ["crf", "INT", {"default": 19, "min": 0, "max": 100}],
+                                   ["save_metadata", "BOOLEAN", {"default": True}]]}}],
+            "save_output": ["BOOLEAN", {"default": True}]}},
+        "input_order": {"required": ["images", "frame_rate", "filename_prefix", "format",
+                                     "save_output"]},
+        "output": ["VHS_FILENAMES"], "python_module": "custom_nodes.vhs"},
+    "VHS_LoadAudio": {
+        "input": {"required": {"audio_file": ["STRING", {"default": "input/"}]},
+                  "optional": {"seek_seconds": ["FLOAT", {"default": 0,
+                                                          "widgetType": "VHSTIMESTAMP"}],
+                               "duration": ["FLOAT", {"default": 0,
+                                                      "widgetType": "VHSTIMESTAMP"}]}},
+        "output": ["AUDIO"], "python_module": "custom_nodes.vhs"},
+    "VHS_BatchManager": {"input": {"required": {"frames_per_batch": ["INT", {"default": 16}]}},
+                         "output": ["VHS_BatchManager"], "python_module": "custom_nodes.vhs"},
+    "Dial": {"input": {"required": {"turn": ["FLOAT", {"widgetType": "KNOB"}]}},
+             "output": ["FLOAT"], "python_module": "custom_nodes.dials"},
+    "PreviewAudio": {"input": {"required": {"audio": ["AUDIO", {}]}}, "output": [],
+                     "python_module": "nodes"},
+    "Grown": {"input": {"required": {"image": ["IMAGE"], "color": ["STRING", {"default": "0"}]},
+                        "optional": {"device": [["cpu", "gpu"], {"default": "cpu"}]}},
+              "output": ["IMAGE"], "python_module": "custom_nodes.grown"},
+}
+
+
+def video_workflow(values):
+    return graph([
+        node(1, "LoadImage", ["in.png", "image"], outputs=[("IMAGE", "IMAGE", [1])]),
+        node(2, "VHS_VideoCombine", values, inputs=[("images", 1)]),
+    ], [[1, 1, 0, 2, 0, "IMAGE"]])
+
+
+def test_a_video_save_node_gets_the_widgets_its_chosen_format_adds():
+    """Its script saves values by name and adds the chosen format's widgets
+    after `format`; the editor sends them, with defaults for any not saved."""
+    prompt = convert(video_workflow({
+        "frame_rate": 24, "loop_count": 0, "filename_prefix": "clips/%date:yyyy%/a",
+        "format": "video/h264-mp4", "pix_fmt": "yuv420p10le", "crf": 30,
+        "save_image": False, "videopreview": {"hidden": False}}), VHS_DEFS, now=NOW)
+    assert prompt["2"]["inputs"] == {
+        "images": ["1", 0], "frame_rate": 24, "filename_prefix": "clips/2026/a",
+        "format": "video/h264-mp4", "pix_fmt": "yuv420p10le", "crf": 30,
+        "save_metadata": True, "save_output": False}
+    gif = convert(video_workflow({"format": "image/gif"}), VHS_DEFS, now=NOW)
+    assert set(gif["2"]["inputs"]) == {"images", "frame_rate", "filename_prefix", "format",
+                                       "save_output"}
+
+
+def test_widgets_custom_scripts_add_or_reshape_are_converted_or_refused_never_dropped():
+    wf = graph([node(1, "VHS_LoadAudio", {"audio_file": "a.wav", "seek_seconds": 1.5,
+                                          "duration": 5})], [])
+    assert convert(wf, VHS_DEFS)["1"]["inputs"] == {
+        "audio_file": "a.wav", "seek_seconds": 1.5, "duration": 5}
+    # A player an older editor kept as a slot is neither saved nor sent.
+    preview = node(2, "PreviewAudio", [], inputs=[("audio", 1), ("audioUI", None, True)])
+    wf = graph([node(1, "VHS_LoadAudio", {"audio_file": "a.wav"},
+                     outputs=[("AUDIO", "AUDIO", [1])]), preview], [[1, 1, 0, 2, 0, "AUDIO"]])
+    assert convert(wf, VHS_DEFS)["2"]["inputs"] == {"audio": ["1", 0]}
+    # A custom definition that grew an input since the save: its default.
+    wf = graph([node(1, "LoadImage", ["in.png", "image"], outputs=[("IMAGE", "IMAGE", [1])]),
+                node(2, "Grown", ["255, 0, 0"], inputs=[("image", 1)])],
+               [[1, 1, 0, 2, 0, "IMAGE"]])
+    assert convert(wf, VHS_DEFS)["2"]["inputs"] == {
+        "image": ["1", 0], "color": "255, 0, 0", "device": "cpu"}
+
+
+@pytest.mark.parametrize("workflow, node_id, words", [
+    (video_workflow([8, 0, "a", "video/h264-mp4", False, True]), "2", "saved by position"),
+    (video_workflow({"format": "image/gif", "force_size": "Disabled"}), "2", "force_size"),
+    (graph([node(1, "VHS_BatchManager", {"frames_per_batch": 4})], []), "1", "rework"),
+    (graph([node(1, "Dial", [0.5])], []), "1", "KNOB"),
+    (graph([node(3, "PrimitiveNode", [60, "fixed"], outputs=[("INT", "INT", [2])]),
+            node(1, "LoadImage", ["in.png", "image"], outputs=[("IMAGE", "IMAGE", [1])]),
+            node(2, "VHS_VideoCombine", {"format": "video/h264-mp4", "crf": 19},
+                 inputs=[("images", 1), ("crf", 2, True)])],
+           [[1, 1, 0, 2, 0, "IMAGE"], [2, 3, 0, 2, 1, "INT"]]), "3", "'crf'"),
+])
+def test_what_a_custom_script_does_that_is_not_modelled_is_refused(workflow, node_id, words):
+    with pytest.raises(Refused) as caught:
+        convert(workflow, VHS_DEFS, now=NOW)
+    assert caught.value.node_id == node_id and words in str(caught.value)
