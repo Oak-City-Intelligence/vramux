@@ -524,7 +524,7 @@ class Front:
                     and "not found" in str(answer.get("error")):
                 # Refused to this caller since the request was looked at.
                 return web.json_response({"error": f"model '{self.tag}' not found"}, status=404)
-            raise Away(f"POST /gpu/jobs answered {status}: {answer}")
+            raise Away(f"vramux answered {status} to the submit: {answer}")
         return web.json_response({"prompt_id": pid, "number": number,
                                   "node_errors": node_errors})
 

@@ -70,3 +70,57 @@ def test_a_real_loopback_connection_is_owned_by_this_process_uid():
     finally:
         for s in (client, accepted, server):
             s.close()
+
+
+# ---- a forwarder names its caller ------------------------------------------------
+
+
+class _Transport:
+    def get_extra_info(self, name):
+        return {"peername": ("127.0.0.1", 40000), "sockname": ("127.0.0.1", 8188)}.get(name)
+
+
+class _Request(dict):
+    """Enough of a request: a socket, headers, and somewhere to cache."""
+
+    def __init__(self, headers=None):
+        super().__init__()
+        self.transport = _Transport()
+        self.headers = headers or {}
+
+
+def _ids(peer_uid: int, operator: int = 1000) -> PeerUids:
+    table = HEADER + row("0100007F:9C40", "0100007F:1FFC", "01", peer_uid)
+    return PeerUids(reader=lambda p: table if p.endswith("tcp") else HEADER, operator=operator)
+
+
+def test_vramuxs_own_user_is_believed_about_whom_it_forwards_for():
+    from vramux.peers import FOR_UID
+
+    ids = _ids(peer_uid=1000)
+    assert ids.uid_of(_Request({FOR_UID: "1003"})) == 1003
+    assert ids.uid_of(_Request()) == 1000, "naming nobody, it is itself"
+    # What is not a uid names nobody. Never the forwarder: a front that
+    # could not find its caller must not be answered as vramux's own user.
+    for nobody in ("unknown", "", " ", "-1", "1e3", "0x3eb", "1003 0"):
+        assert ids.uid_of(_Request({FOR_UID: nobody})) is None, nobody
+    assert ids.is_operator(_Request())
+    assert not ids.is_operator(_Request({FOR_UID: "1003"})), "it speaks for somebody else"
+
+
+def test_a_name_from_anybody_else_is_ignored():
+    from vramux.peers import FOR_UID
+
+    for stranger in (1001, 0):
+        ids = _ids(peer_uid=stranger)
+        assert ids.uid_of(_Request({FOR_UID: "1003"})) == stranger
+        assert not ids.is_operator(_Request())
+    # And from vramux's own user too, where nothing forwards (no entry has a front).
+    assert _ids(peer_uid=1000).uid_of(_Request({FOR_UID: "1003"}), forwarded=False) == 1000
+
+
+def test_a_uid_is_named_the_way_it_is_read_back():
+    from vramux.peers import name_uid, named_uid
+
+    for uid in (0, 1003, None):
+        assert named_uid(name_uid(uid)) == uid
