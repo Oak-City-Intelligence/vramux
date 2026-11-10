@@ -29,7 +29,8 @@ from vramux.scheduler import RENDER, Scheduler
 
 from workflow_front import front as front_mod, standin as standin_mod
 from workflow_front.core import SELF, Core
-from workflow_front.peers import FOR_UID, name_uid
+from workflow_front.front import FRONT_STACK, Front
+from workflow_front.peers import FOR_UID, PeerUids, name_uid
 from workflow_front.serve import Fronts
 from workflow_front.standin import StandIn
 
@@ -112,6 +113,8 @@ class FrontStack(FakeStack):
 
     async def view(self, request):
         self.view_hits = getattr(self, "view_hits", 0) + 1
+        if getattr(self, "view_gate", None) is not None:
+            await self.view_gate.wait()
         if request.query["filename"] in getattr(self, "broken_views", ()):
             return web.Response(status=500)
         return web.Response(body=b"png:" + request.query["filename"].encode(),
@@ -953,3 +956,146 @@ async def test_every_prompt_and_conversion_logs_who_sent_it_and_the_job_keeps_th
     job = r.store.find_prompt(STACK, sent["prompt_id"])[0]
     assert (f"{STACK}: prompt {sent['prompt_id']} (job {job.id}, converted from a saved "
             f"graph) from uid {me} ({name})") in caplog.text
+
+
+# ---- two programs ------------------------------------------------------------------------
+
+
+async def test_while_vramux_is_away_the_front_says_so_and_carries_on_when_it_is_back(rig, caplog):
+    r = await rig()
+    there = r.fronts.core.base
+    r.fronts.core.base = f"http://127.0.0.1:{_free_port()}"
+    caplog.set_level(logging.WARNING, logger="workflow_front.front")
+    for route in ("/system_stats", "/queue", "/history", "/object_info"):
+        resp = await r.front.get(route)
+        assert resp.status == 503 and resp.headers["Retry-After"], route
+        assert "vramux is not answering" in (await resp.json())["error"]
+    # Nothing is answered that vramux has not been asked about: who may be
+    # answered is its to say, and it cannot.
+    assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 503
+    assert "vramux is not answering" in caplog.text
+    r.fronts.core.base = there
+    assert (await r.front.get("/system_stats")).status == 200
+    assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 200
+
+
+async def test_the_stack_is_not_stopped_under_a_copy_that_takes_long(rig, monkeypatch):
+    # An output can be large. The scheduler's read of a finished prompt is
+    # not held past KEEP_WAIT for the copy: it is told the prompt is still
+    # running, in its history and on its queue, and asks again, so the job
+    # is not done, and the stack not stopped, until the copy is made.
+    monkeypatch.setattr(front_mod, "KEEP_WAIT", 0.05)
+    r = await rig()
+    r.fake.view_gate = asyncio.Event()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await until(lambda: getattr(r.fake, "view_hits", 0) == 1)
+    assert pid in r.fake.history, "finished on the stack"
+    await asyncio.sleep(0.3)        # several of the scheduler's reads go by
+    [job] = r.store.all()
+    assert job.state == "running" and r.sch.mode == RENDER
+    assert STACK in {x.tag for x in r.arbiter.residents}
+    assert r.fake.prompts == [GRAPH], "still running, to the scheduler: not submitted again"
+    # A client asking meanwhile is answered by the stack itself, which is up.
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["status"]["status_str"] == "success"
+
+    r.fake.view_gate.set()
+    await stopped_after_render(r)
+    assert job.state == DONE and r.fake.view_hits == 1, "one copy, made once"
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["outputs"]["9"]["images"][0]["filename"] == f"{pid}.png"
+    assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 200
+
+
+async def test_copies_are_kept_while_vramux_cannot_say_which_jobs_it_has(rig, monkeypatch, caplog):
+    r = await rig()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    [job] = r.store.all()
+    copies = r.standin.root / "stack_1" / "outputs" / job.id
+    assert copies.is_dir()
+    # vramux set its job file aside at startup: its jobs are unknown, not gone.
+    r.store._jobs.clear()
+    r.store.loaded = False
+    caplog.set_level(logging.WARNING, logger="workflow_front.serve")
+    await r.fronts.sync()
+    await r.fronts.sync()
+    await asyncio.sleep(0.05)
+    assert copies.is_dir(), "not swept"
+    assert caplog.text.count("job file was not loaded; keeping every output copy") == 1
+    # Not served either: a copy answers for a job vramux still keeps.
+    assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 404
+    r.store.loaded = True
+    await r.fronts.sync()
+    await until(lambda: not copies.exists())
+
+
+def test_a_copy_filed_after_the_listing_was_asked_for_is_left_alone(tmp_path):
+    standin = StandIn(tmp_path)
+    new = tmp_path / "stack_1" / "outputs" / "a-job-vramux-had-not-made-yet"
+    new.mkdir(parents=True)
+    assert standin.sweep(STACK, [], asked=new.stat().st_mtime - 1) == 0 and new.is_dir()
+    assert standin.sweep(STACK, ["a-job-vramux-had-not-made-yet"], asked=new.stat().st_mtime + 1) == 0
+    assert standin.sweep(STACK, [], asked=new.stat().st_mtime + 1) == 1 and not new.exists()
+
+
+async def test_the_model_route_on_vramux_gives_the_fronts_answers_socket_included(rig):
+    r = await rig()
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    direct = await (await r.front.get("/queue")).json()
+    assert await (await r.main.get(f"/m/{STACK}/queue")).json() == direct
+    assert len(direct["queue_pending"]) == 1
+    ws = await r.main.ws_connect(f"/m/{STACK}/ws?clientId=agent-1")
+    msg = await ws.receive_json(timeout=2)
+    assert msg == {"type": "status", "data": {
+        "status": {"exec_info": {"queue_remaining": 1}}, "sid": "agent-1"}}
+    await ws.close()
+    assert r.arbiter.events == [f"start:{LLM}"]
+
+
+# ---- the scheduler's side of the port ------------------------------------------------------
+
+
+async def test_the_schedulers_side_answers_the_fronts_own_user_and_nobody_else(rig):
+    r = await rig()
+    side = await r.front.get(FRONT_STACK)
+    assert side.status == 200 and (await side.json())["model"] == STACK
+    # Somebody the front names (vramux handing on `/m/`): an ordinary
+    # client of the port, whose path this is not.
+    r.caller.uid = 4242
+    for client, path in ((r.front, FRONT_STACK), (r.main, f"/m/{STACK}{FRONT_STACK}")):
+        resp = await client.get(path)
+        assert resp.status == 503 and "model" not in await resp.json(), path
+    # And a front whose caller is another user altogether.
+    r.caller.uid = SELF
+    other = Front(STACK, r.fronts.core, r.standin, PeerUids(operator=os.getuid() + 1))
+    async with TestClient(TestServer(other.app())) as client:
+        for method in ("GET", "DELETE"):
+            resp = await client.request(method, FRONT_STACK)
+            assert resp.status == 503 and "model" not in await resp.json(), method
+        prompt = await client.post(f"{FRONT_STACK}/prompt", json={"prompt": GRAPH},
+                                   headers={front_mod.UPSTREAM_HEADER: "http://127.0.0.1:1"})
+        assert prompt.status == 503
+    assert r.fake.prompts == [] and r.store.all() == []
+
+
+async def test_a_name_from_anybody_but_the_fronts_own_user_is_not_believed(rig):
+    r = await rig(allow_uids={4242})
+
+    def strangers_table(path: str) -> str:
+        # The kernel's table, with every socket owned by uid 5555.
+        lines = open(path).read().splitlines()
+        return "\n".join([lines[0]] + [
+            " ".join(c[:7] + ["5555"] + c[8:]) for c in (ln.split() for ln in lines[1:])
+            if len(c) > 7]) + "\n"
+
+    front = Front(STACK, r.fronts.core, r.standin, PeerUids(reader=strangers_table))
+    async with TestClient(TestServer(front.app())) as client:
+        resp = await client.get("/queue", headers={FOR_UID: "4242"})
+        assert resp.status == 404
+        assert await resp.json() == {"error": f"model '{STACK}' not found"}
+    # From the front's own user, the same name is who the request is from.
+    r.caller.uid = 4242
+    assert (await r.front.get("/queue")).status == 200

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end proof of the workflow-server stand-in (`front_port`).
+"""End-to-end proof of the workflow-server front (`front_port`).
 
 Stands in for an agent driving an image stack through its front, with no LLM
 of its own beyond a small chat model it calls between steps
@@ -10,8 +10,8 @@ of its own beyond a small chat model it calls between steps
   2. uploads a tiny PNG, submits a small workflow with POST /prompt, calls
      the chat model, polls /history/{id} every second (calling the chat model
      meanwhile), then fetches the first output with /view
-  3. reads vramux's log for the run: exactly one swap to the stack and one
-     back
+  3. reads the log of vramux and the front for the run: exactly one swap to
+     the stack and one back
   4. (--as-other USER) as another local user, every route that names the
      entry is refused or leaves it out. Refused means the connection is
      turned away, a 403, or (on vramux's routes) exactly the answer the same
@@ -23,6 +23,9 @@ those as answered when /system_stats says so.
 
 `--as USER` runs phases 1-2 as that user (the entry's tenant) through
 `sudo -n -u USER`; the log is still read by the caller. Stdlib only.
+
+vramux and the front are two units, and the proof reads both logs: the swaps
+are vramux's lines, the snapshot and the replayed upload the front's.
 
     python3 tools/standin_proof.py --front http://127.0.0.1:8188 --stack-tag imagestack:1
     python3 tools/standin_proof.py --selftest      # against a local fake, no GPU
@@ -51,8 +54,8 @@ import urllib.request
 import uuid
 import zlib
 
-DEFAULT_LOG_CMD = ("journalctl --user -u vramux --since @{since} --until @{until} "
-                   "--no-pager -o cat")
+DEFAULT_LOG_CMD = ("journalctl --user -u vramux -u vramux-front --since @{since} "
+                   "--until @{until} --no-pager -o cat")
 DEFAULT_SUDO = "sudo -n -u {user}"
 RESULT_TAG = "STANDIN-RESULT "
 READ_ROUTES = ("/system_stats", "/queue", "/object_info", "/models", "/history", "/api/queue")
@@ -61,6 +64,12 @@ IMAGE_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"RIFF", b"GIF8")
 # Self-test only: the fake servers read the caller's "uid" from this header,
 # since a fake cannot read the kernel's socket table for a sudo'd caller.
 _FAKE_USER = os.environ.get("STANDIN_PROOF_FAKE_USER")
+
+# Tests only: name the user each request is for, the way a front names its
+# caller to vramux. Both believe it from their own user and from nobody
+# else, so this runs the proof against the real programs, as the user they
+# run as, with no sudo and no second account.
+_FOR_UID = os.environ.get("STANDIN_PROOF_FOR_UID")
 
 
 # ---- reporting ----------------------------------------------------------------
@@ -97,6 +106,8 @@ def request(method: str, url: str, body=None, *, timeout: float = 30.0,
         req.add_header("Content-Type", ctype)
     if _FAKE_USER:
         req.add_header("X-Fake-User", _FAKE_USER)
+    if _FOR_UID:
+        req.add_header("X-Vramux-For-Uid", _FOR_UID)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read(), dict(resp.headers)
@@ -658,8 +669,8 @@ def parse(argv=None):
     p.add_argument("--checkpoint", help="render the built-in workflow on this checkpoint "
                                         "instead of Z-Image Turbo")
     p.add_argument("--log-cmd", default=DEFAULT_LOG_CMD,
-                   help="prints vramux's log between {since} and {until} (epoch seconds; "
-                        "{ts} = {since}). Default: %(default)s")
+                   help="prints the log of vramux and the front between {since} and "
+                        "{until} (epoch seconds; {ts} = {since}). Default: %(default)s")
     p.add_argument("--timeout", type=float, default=600.0,
                    help="seconds to wait for the render, and for each chat call")
     p.add_argument("--as", dest="as_user", metavar="USER",
