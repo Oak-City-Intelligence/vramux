@@ -196,6 +196,9 @@ class StandIn:
             # a read timeout, so a wedged stack is an error, not a hang.
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=300),
+                # Every client's requests to the stack share this session: a
+                # cookie the stack set for one must not go with the next's.
+                cookie_jar=aiohttp.DummyCookieJar(),
             )
         return self._session
 

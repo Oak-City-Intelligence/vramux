@@ -73,6 +73,14 @@ class Fronts:
                 del self._listening[tag]
                 await runner.cleanup()
                 log.info("%s: no longer fronted on %s:%d", tag, self.host, port)
+            elif not front_socket(port).is_socket():
+                # Its socket file is gone from under it (a tidied runtime
+                # directory): the port still answers clients, but vramux
+                # cannot reach it, and nothing renders. Listen afresh.
+                del self._listening[tag]
+                await runner.cleanup()
+                log.warning("%s: its socket file %s is gone; listening again",
+                            tag, front_socket(port))
         for tag, view in wanted.items():
             self.front(tag).private = bool(view.get("private"))
             if tag not in self._listening:
@@ -131,8 +139,10 @@ class Fronts:
             await asyncio.sleep(delay)
 
     async def close(self) -> None:
-        for _port, runner in self._listening.values():
-            await runner.cleanup()
+        # All at once: each waits a moment for what it has in flight, and
+        # the stop is not to take that moment once per entry.
+        await asyncio.gather(*(runner.cleanup() for _port, runner in self._listening.values()),
+                             return_exceptions=True)
         self._listening.clear()
         for front in self.fronts.values():
             await front.close()

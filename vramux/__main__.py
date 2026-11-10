@@ -27,7 +27,7 @@ from .lease import (
 )
 from .jobs import JobStore, default_jobs_file
 from .observer import CostCache, Observer
-from .private import answering, ensure_run_dir, own_socket
+from .private import answering, ensure_run_dir, fits, own_socket
 from .registry import ModelRegistry
 from .router import make_app
 from .residency import (
@@ -53,6 +53,11 @@ def _socket_for_fronts(port: int):
                   "not be answered", exc)
         return None
     path = own_socket(port)
+    if not fits(path):
+        log.error("no socket file for fronts: %s is too long a path for one (set "
+                  "VRAMUX_RUN_DIR to a shorter directory); an entry with a front_port "
+                  "will not be answered", path)
+        return None
     if answering(path):
         # Binding would take the file from under whoever is answering on it.
         log.error("%s is already answered by another vramux; leaving it alone", path)

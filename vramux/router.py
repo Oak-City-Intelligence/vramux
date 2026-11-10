@@ -39,9 +39,9 @@ from .lease import (
     NotGrantable,
     UnknownLease,
 )
-from .jobs import PENDING, RUNNING
+from .jobs import DONE, FAILED, PENDING, RUNNING
 from .peers import FOR_UID, PeerUids, describe, name_uid, named_uid
-from .private import front_socket, private
+from .private import front_socket, ours, private
 from .registry import ModelRegistry
 from .residency import BackendLoading, ClientGone, ResidencyArbiter
 from .scheduler import Scheduler
@@ -90,9 +90,14 @@ JOB_WAIT_DEFAULT = 300.0
 JOB_WAIT_MAX = 3600.0
 
 # What a submitter may choose for a prompt id. The stack is handed the prompt
-# under it and asked for its history by it, so it is a plain token: an id that
-# could be read as a path, or as two, would wedge every render behind it.
-_PROMPT_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+# under it and asked for its history by it, so it is a plain token that
+# begins with a letter or a digit: an id that could be read as a path, as
+# two, or as `..`, would wedge every render behind it.
+_PROMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+# How a workflow with no id of its own is known: by its place in its job.
+# Nobody may choose an id of that shape, or one job could answer to another's.
+_PLACE_ID = re.compile(r"[0-9a-f]{32}-[0-9]+")
 
 # Seconds a front has to accept a connection on its socket file. It is a
 # process on this machine: one that has not taken it by then is not there.
@@ -219,7 +224,10 @@ class Router:
         # timeout is essential: a wedged upstream that accepts the connection
         # and then never writes would otherwise hang the caller forever.
         self._client_session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=UPSTREAM_READ_TIMEOUT)
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=UPSTREAM_READ_TIMEOUT),
+            # Every caller's requests share this session: a cookie a backend
+            # set for one of them must not ride along with the next one's.
+            cookie_jar=aiohttp.DummyCookieJar(),
         )
         await self.arbiter.reconcile(self.registry.all())
         if self.broker is not None:
@@ -637,9 +645,11 @@ class Router:
             pid = item.get("prompt_id")
             if pid is None:
                 pid = str(uuid.uuid4())
-            elif not isinstance(pid, str) or not _PROMPT_ID.fullmatch(pid):
+            elif not isinstance(pid, str) or not _PROMPT_ID.fullmatch(pid) \
+                    or _PLACE_ID.fullmatch(pid):
                 return bad(f"prompt {i}: prompt_id must be 1 to 128 letters, digits, "
-                           f"dots, dashes or underscores")
+                           f"dots, dashes or underscores, beginning with a letter or a "
+                           f"digit, and not a job id followed by a workflow's number")
             if pid in seen or store.find_prompt(spec.tag, pid):
                 return bad(f"prompt_id {pid} is already in use", status=409)
             seen.add(pid)
@@ -721,6 +731,9 @@ class Router:
 
         - `?model=TAG`: one model's
         - `?open=1`: those with work left
+        - `?settled=1`: those with a result, a workflow that finished or
+          failed; `&last=N` keeps the N that settled most recently (a job
+          with work left counts from when it was queued)
         - `?prompt_id=ID`: the one holding the prompt known by that id — the
           submitter's, the stack's, or `{job id}-{index}` for a workflow
           that has neither
@@ -757,6 +770,16 @@ class Router:
             and (not on("open") or not j.terminal)
             and (not pid or holds(j))
         ]
+        if on("settled"):
+            jobs = [j for j in jobs
+                    if any(w.state in (DONE, FAILED) for w in j.workflows)]
+            last = query.get("last", "")
+            if last.isascii() and last.isdigit() and len(last) <= 9:
+                # In the order they settled, which is the order a history
+                # lists them in; then as every listing is, oldest first.
+                recent = sorted(jobs, key=lambda j: j.finished or j.created)[-int(last):] \
+                    if int(last) else []
+                jobs = [j for j in jobs if j in recent]
         if on("ids"):
             return web.json_response({"jobs": [{"id": j.id, "model": j.model} for j in jobs]})
         return web.json_response(
@@ -1345,6 +1368,9 @@ class Router:
                 timeout=aiohttp.ClientTimeout(
                     total=None, sock_connect=FRONT_CONNECT_TIMEOUT,
                     sock_read=UPSTREAM_READ_TIMEOUT),
+                # One session for every caller's requests: what the front
+                # sets for one of them is not sent with the next one's.
+                cookie_jar=aiohttp.DummyCookieJar(),
             )
         return session
 
@@ -1365,6 +1391,10 @@ class Router:
         who = {FOR_UID: name_uid(self.caller(request))}
         session = self._front_session(spec)
         try:
+            if not ours(front_socket(spec.front_port)):
+                # No file, or one that is not this user's in a directory
+                # closed to everybody else: nothing there is a front of ours.
+                raise OSError("no socket file of its own to reach it on")
             if request.headers.get("Upgrade", "").lower() == "websocket":
                 return await self._front_socket(request, session, url, who)
             # A caller's own word on who it is, or on where a stack is, goes
@@ -1391,6 +1421,10 @@ class Router:
                 k: v for k, v in upstream.headers.items()
                 if k.lower() not in self._PROXY_DROP
             }
+            if upstream.content_length == 0:
+                # An answer with nothing in it goes on as one: streamed, it
+                # would gain a content type the front never gave it.
+                return web.Response(status=upstream.status, headers=out_headers)
             resp = web.StreamResponse(status=upstream.status, headers=out_headers)
             await resp.prepare(request)
             try:

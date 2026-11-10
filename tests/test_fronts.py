@@ -272,11 +272,19 @@ async def test_a_name_on_the_socket_file_is_who_the_request_is_from(rig, caplog)
     job = r.store.get((await sent.json())["id"])
     assert job.uid == TENANT, "the job is the named user's, not the front's"
     assert f"{STACK}: job {job.id} (1 workflow(s)) from uid {TENANT}" in caplog.text
-    # What is not a uid names nobody, and nobody is refused: never answered
-    # as the user who sent it.
-    for bad in ("unknown", "", "-1", "0x10", f"{STRANGER} {TENANT}"):
+
+
+async def test_what_is_not_a_uid_names_nobody_not_the_one_who_sent_it(rig):
+    # The entry lists vramux's own user. A front that could not find its
+    # caller says so, and that caller is nobody: answered as the front's own
+    # user they would be let in.
+    r = await rig(allow_uids={ME})
+    assert (await r.own.get(f"/gpu/fronts/{STACK}")).status == 200, "itself, naming no one"
+    for bad in ("unknown", "", "-1", "0x10", f"{ME} {ME}", "9" * 5000):
         resp = await r.own.get(f"/gpu/fronts/{STACK}", headers={FOR_UID: bad})
         assert resp.status == 404, bad
+        listed = await (await r.own.get("/gpu/fronts", headers={FOR_UID: bad})).json()
+        assert listed == {"fronts": []}, bad
 
 
 async def test_a_name_on_the_port_is_not_believed_whoever_sends_it(rig):
@@ -344,6 +352,13 @@ async def test_a_prompt_id_in_use_is_refused_and_queues_nothing(rig):
     # path, or as two, would wedge every render behind it.
     ({"prompts": [{"prompt": GRAPH, "prompt_id": "x/y"}]}, "prompt_id must be"),
     ({"prompts": [{"prompt": GRAPH, "prompt_id": "a?b"}]}, "prompt_id must be"),
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": ".."}]}, "prompt_id must be"),
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": "."}]}, "prompt_id must be"),
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": "-rf"}]}, "prompt_id must be"),
+    # How a workflow with no id is known. Chosen by a submitter, one job
+    # would answer to another's.
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": "0123456789abcdef0123456789abcdef-0"}]},
+     "prompt_id must be"),
     ({"prompts": [{"prompt": GRAPH, "prompt_id": "a" * 129}]}, "prompt_id must be"),
     ({"prompts": [{"prompt": GRAPH}], "workflows": [GRAPH]}, "not both"),
 ])
@@ -386,6 +401,31 @@ async def test_a_models_jobs_are_listed_no_more_of_them_than_asked_for(rig):
     assert await listed(f"?model={STACK}&ids=1") == [
         {"id": done.id, "model": STACK}, {"id": queued.id, "model": STACK}]
     assert await listed("?model=ghost:1") == []
+
+
+async def test_the_jobs_that_settled_last_are_listed_without_the_rest(rig):
+    r = await rig()
+    jobs = [r.store.submit(STACK, [GRAPH]) for _ in range(4)]
+    first, second, third, waiting = jobs
+    # Settled out of the order they were queued in: a history lists them in
+    # the order they settled, and that is the order the last few are taken in.
+    for job, at in ((second, 10.0), (third, 20.0), (first, 30.0)):
+        r.store.mark_done(job, job.workflows[0], [])
+        job.finished = job.created + at
+    cancelled = r.store.submit(STACK, [GRAPH])
+    r.store.cancel(cancelled)
+
+    async def ids(query: str) -> list:
+        return [j["id"] for j in
+                (await (await r.client.get(f"/gpu/jobs?model={STACK}{query}")).json())["jobs"]]
+
+    assert await ids("&settled=1") == [first.id, second.id, third.id], \
+        "with a result: not the one still queued, and not the one cancelled"
+    assert await ids("&settled=1&last=2") == [first.id, third.id], "the two that settled last"
+    assert await ids("&settled=1&last=1") == [first.id]
+    assert await ids("&settled=1&last=0") == []
+    assert await ids("&settled=1&last=50") == [first.id, second.id, third.id]
+    assert len(await ids("&last=1")) == 5, "`last` is of those that settled, or it is nothing"
 
 
 async def test_one_workflow_of_a_batch_is_cancelled_or_marked_withdrawn(rig):
@@ -444,6 +484,43 @@ async def test_the_model_route_of_a_fronted_entry_is_handed_to_its_front(rig):
     assert (await r.own.get(f"/m/{STACK}/queue", headers=named(STRANGER))).status == 404
     assert len(r.front.clients) == reached, "a caller the entry does not answer never reaches it"
     assert r.arbiter.events == [f"start:{LLM}"], "nothing loads"
+
+
+async def test_an_answer_with_nothing_in_it_is_handed_on_as_the_front_gave_it(rig):
+    r = await rig()
+
+    async def handle(request):
+        return web.Response(status=200)          # as a queue edit is answered
+
+    r.front.handle = handle
+    await r.runner.cleanup()
+    await rig.listen(r)
+    resp = await r.client.post(f"/m/{STACK}/queue", json={"clear": True})
+    assert resp.status == 200 and await resp.read() == b""
+    assert "Content-Type" not in resp.headers, "none was given, and none is made up"
+
+
+async def test_what_a_front_sets_for_one_caller_is_not_sent_with_the_next_ones(rig):
+    r = await rig()
+    seen = []
+
+    async def handle(request):
+        seen.append(request.headers.get("Cookie"))
+        resp = web.json_response({})
+        resp.set_cookie("session", "the-first-caller-s")
+        return resp
+
+    r.front.handle = handle
+    await r.runner.cleanup()
+    await rig.listen(r)
+    url = str(r.client.make_url(f"/m/{STACK}/queue"))
+    for _ in range(3):
+        # Each a caller of its own, with no cookie to send.
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as caller:
+            async with caller.get(url) as resp:
+                assert resp.status == 200 and "session" in resp.headers.get("Set-Cookie", "")
+    assert seen == [None, None, None], \
+        "one session carries every caller's requests to the front, and keeps nothing between them"
 
 
 async def test_a_socket_asked_for_that_is_no_handshake_opens_nothing(rig):
@@ -600,14 +677,37 @@ async def test_a_stack_lost_every_time_it_comes_up_is_tried_less_and_less_often(
     r.front.unreached = True
     r.store.submit(STACK, [GRAPH])
     flip_now(r, monkeypatch)
-    await until(lambda: r.sch._lost >= 3 and r.sch.mode != RENDER, timeout=5)
-    lost = r.sch._lost
-    wait = r.sch._not_before - time.monotonic()
+    await until(lambda: r.sch._lost.get(STACK, 0) >= 3 and r.sch.mode != RENDER, timeout=5)
+    lost = r.sch._lost[STACK]
+    wait = r.sch._away[STACK] - time.monotonic()
     assert wait > sched_mod.retry_after(lost) * 0.5 > sched_mod.retry_after(1)
     # One render that keeps its stack, and the count starts again.
     r.front.unreached = False
     await until(lambda: r.store.all()[0].state == DONE, timeout=5)
-    assert r.sch._lost == 0
+    assert STACK not in r.sch._lost
+
+
+async def test_a_stack_that_keeps_being_lost_does_not_keep_another_models_jobs_waiting(
+        rig, monkeypatch):
+    monkeypatch.setattr(sched_mod, "_FLIP_RETRY", 30.0)      # the shipped wait
+    r = await rig()
+    r.front.unreached = True
+    stuck = r.store.submit(STACK, [GRAPH])          # the older job, on the stack that is lost
+    theirs = r.store.submit(OTHER, [{"9": {}}])
+    flip_now(r, monkeypatch)
+    # The wait for the lost stack is that entry's alone. The other model's
+    # job runs at once, not half a minute later, and not never.
+    await until(lambda: theirs.state == DONE, timeout=5)
+    assert r.fake.prompts == [{"9": {}}]
+    assert stuck.state == RUNNING and r.sch._lost == {STACK: 1}
+    assert r.arbiter.events.count(f"start:{STACK}") == 1, "and it is not tried again yet"
+
+
+def test_the_wait_after_any_number_of_failures_is_a_number():
+    # Doubled once per failure it stopped being one a float can hold after
+    # a thousand of them, ten days in, and the error ended the scheduler.
+    for failures in (0, 1, 33, 1025, 10**6):
+        assert 0 < sched_mod.retry_after(failures) <= sched_mod._FLIP_RETRY_MAX
 
 
 async def test_a_front_that_restarts_mid_render_does_not_cost_the_render(rig, monkeypatch, caplog):

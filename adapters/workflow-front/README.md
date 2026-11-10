@@ -112,8 +112,10 @@ waits for it (for up to 20 s) and goes on.
 
 What it keeps lives under the state directory, mode 0700: one folder per
 entry with `snapshot.json`, `uploads/` and `outputs/<job id>/`. A job's
-copies are dropped when vramux forgets the job. The stack's own directories
-are never read.
+copies are dropped when vramux forgets the job, which this front learns
+from the vramux it asks: a second vramux on the same account needs a state
+directory of its own, as it does for its job file. The stack's own
+directories are never read.
 
 ## Who is who
 

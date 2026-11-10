@@ -15,8 +15,9 @@ may see or queue what is decided in one place, by vramux, from the entry's
 * `GET /gpu/fronts/{tag}`: one entry as a caller may see it — where its
   stack is while a render has it up — or the 404 they get for a name that
   does not exist.
-* `GET /gpu/jobs?model=TAG`, narrowed with `open=1`, `prompt_id=ID` or
-  `ids=1`, and with `prompts=1` for the graph of every prompt still queued.
+* `GET /gpu/jobs?model=TAG`, narrowed with `open=1`, `settled=1&last=N`,
+  `prompt_id=ID` or `ids=1`, and with `prompts=1` for the graph of every
+  prompt still queued.
 * `POST /gpu/jobs` with `prompts`: queue whole submit bodies; the answer
   carries each one's prompt id and queue number.
 * `DELETE /gpu/jobs/{id}?workflow=N[&withdrawn=1]`: cancel one prompt that
@@ -34,7 +35,7 @@ from urllib.parse import quote
 import aiohttp
 
 from .peers import FOR_UID, name_uid
-from .private import own_socket
+from .private import ours, own_socket
 
 # Per call. These are requests on a socket file for a few kilobytes of JSON.
 _TIMEOUT = 15.0
@@ -69,6 +70,8 @@ class Core:
             self._session = aiohttp.ClientSession(
                 connector=aiohttp.UnixConnector(path=self.path),
                 timeout=aiohttp.ClientTimeout(total=_TIMEOUT),
+                # Calls made for every client share this session.
+                cookie_jar=aiohttp.DummyCookieJar(),
             )
         return self._session
 
@@ -83,6 +86,10 @@ class Core:
         """(status, body). `who` is the uid the call is made for (None for a
         caller nobody could find), or `SELF`."""
         headers = {} if who is SELF else {FOR_UID: name_uid(who)}
+        if not ours(self.path):
+            # No file, or one that is not this user's in a directory closed
+            # to everybody else: whatever answers there is not vramux.
+            raise Away(f"{method} {path}: no socket file of vramux's at {self.path}")
         try:
             async with self.session().request(
                 method, _BASE + path, headers=headers, json=json, params=params,
@@ -117,14 +124,18 @@ class Core:
     # ---- jobs -----------------------------------------------------------------
 
     async def jobs(self, tag: str, who: Any, *, prompts: bool = False, open: bool = False,
-                   prompt_id: Optional[str] = None, ids: bool = False) -> List[Dict[str, Any]]:
+                   prompt_id: Optional[str] = None, ids: bool = False,
+                   settled: Optional[int] = None) -> List[Dict[str, Any]]:
         """The entry's jobs, oldest first, no more of them than is asked
-        for: a listing is drawn for every poll of a queue or a history."""
+        for: a listing is drawn for every poll of a queue or a history.
+        `settled=N` is the N jobs with a result that settled most recently."""
         params = {"model": tag}
         if prompts:
             params["prompts"] = "1"
         if open:
             params["open"] = "1"
+        if settled is not None:
+            params["settled"], params["last"] = "1", str(settled)
         if prompt_id is not None:
             params["prompt_id"] = prompt_id
         if ids:

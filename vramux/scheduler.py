@@ -50,7 +50,7 @@ from urllib.parse import quote, urlencode
 import aiohttp
 
 from .jobs import MAX_ATTEMPTS, RUNNING, Job, JobStore, Workflow, _iso
-from .private import front_socket
+from .private import front_socket, ours
 from .registry import ModelRegistry, ModelSpec
 from .residency import ResidencyArbiter
 
@@ -99,7 +99,9 @@ _STARTS_PER_JOB = 3
 
 def retry_after(failures: int) -> float:
     """Seconds to wait after `failures` consecutive failed flips."""
-    return min(_FLIP_RETRY * 2 ** max(0, failures - 1), _FLIP_RETRY_MAX)
+    # The doubling stops long before the count does: past a few dozen it
+    # would be a number no float holds, raised from inside the back-off.
+    return min(_FLIP_RETRY * 2 ** min(max(0, failures - 1), 32), _FLIP_RETRY_MAX)
 
 # A prompt absent from both history and queue this many reads in a row is
 # gone, not between the two: the server moves a finished prompt from one to
@@ -230,12 +232,14 @@ class Scheduler:
         self._client: Optional[aiohttp.ClientSession] = None
         # One session per front, on its socket file.
         self._fronts: Dict[int, aiohttp.ClientSession] = {}
-        # Entries whose front did not answer, by tag: the monotonic time each
-        # is next asked. Only that entry waits meanwhile.
+        # Entries held back, by tag: the monotonic time each is next tried.
+        # One whose front did not answer, and one whose stack was lost in
+        # its last render. Only that entry waits meanwhile: another model's
+        # jobs are not kept from the card by a stack that is not theirs.
         self._away: Dict[str, float] = {}
         self._away_logged: set = set()
-        # Renders in a row that lost their stack.
-        self._lost = 0
+        # Renders in a row that lost their stack, by tag.
+        self._lost: Dict[str, int] = {}
         self.window: Optional[Dict[str, Any]] = None
         self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
@@ -322,6 +326,7 @@ class Scheduler:
             session = self._fronts[spec.front_port] = aiohttp.ClientSession(
                 connector=aiohttp.UnixConnector(path=str(front_socket(spec.front_port))),
                 timeout=aiohttp.ClientTimeout(total=_HTTP_TIMEOUT),
+                cookie_jar=aiohttp.DummyCookieJar(),
             )
         return session
 
@@ -340,6 +345,10 @@ class Scheduler:
         """Whether `spec`'s front is there. Asked before the card moves: a
         stack whose front is away would be started with nobody to keep what
         it renders, and stopped with its results still on it."""
+        if not ours(front_socket(spec.front_port)):
+            # No file, or one that is not this user's in a directory closed
+            # to everybody else: nothing there is a front of ours.
+            return False
         try:
             async with self._front_session(spec).get(
                 FRONT_STACK_URL, timeout=aiohttp.ClientTimeout(total=_FRONT_PROBE),
@@ -348,10 +357,10 @@ class Scheduler:
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return False
 
-    def _front_away(self, spec: ModelSpec, now: float) -> bool:
-        """Whether `spec`'s front did not answer, and is not due to be asked
-        again yet."""
-        return spec.front_port is not None and now < self._away.get(spec.tag, 0.0)
+    def _held_back(self, spec: ModelSpec, now: float) -> bool:
+        """Whether `spec` is waiting out a front that did not answer or a
+        stack that was lost, and is not due to be tried again yet."""
+        return now < self._away.get(spec.tag, 0.0)
 
     async def _front_returns(self) -> bool:
         """A request of this render found no front to connect to. Wait for
@@ -436,14 +445,15 @@ class Scheduler:
                 return None
         if self.window is not None:
             spec = self.job_spec(self.window["model"])
-            if spec is not None:
+            if spec is not None and not self._held_back(spec, now):
                 return spec, "window"
         wall = time.time()
         candidates = []
         for spec in self._job_specs():
-            if self._front_away(spec, now):
-                # Its front is not there to hand the work to. Its jobs keep
-                # their place; another model's are not made to wait for it.
+            if self._held_back(spec, now):
+                # Its front is not there to hand the work to, or its stack
+                # was just lost. Its jobs keep their place; another model's
+                # are not made to wait for it.
                 continue
             open_jobs = self.store.open_jobs(spec.tag)
             if open_jobs:
@@ -550,16 +560,17 @@ class Scheduler:
         reason = "drained"
         try:
             reason = await self._drain(spec, batch)
-            self._lost = 0
+            self._lost.pop(spec.tag, None)
         except _Lost as exc:
             reason = f"lost the stack: {exc}"
             # Counted across renders, not flips: the stack came up each
             # time, so the flips themselves succeeded, and a stack that is
             # lost every time it comes up would otherwise take the card from
-            # the language models every half minute for ever.
-            self._lost += 1
-            self._failures = self._lost - 1
-            self._failed()
+            # the language models every half minute for ever. And held
+            # against this entry alone: the next model's jobs are not owed
+            # a wait for a stack that is not theirs.
+            lost = self._lost[spec.tag] = self._lost.get(spec.tag, 0) + 1
+            self._away[spec.tag] = time.monotonic() + retry_after(lost)
         finally:
             released = time.monotonic()
             parked = len(self.arbiter.parked)

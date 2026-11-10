@@ -146,11 +146,13 @@ not defended.
   takes one: the graph under `prompt`, and beside it whatever should reach
   the stack with it (`client_id`, `extra_data`, a `prompt_id` of the
   submitter's choosing: a plain token of letters, digits, dots, dashes and
-  underscores, minted when it gives none and refused with 409 while a job
-  on the same model still answers to it). The answer then lists each one's
-  `prompt_id` and queue `number`. The listing narrows further with
-  `?open=1` (jobs with work left), `?prompt_id=ID` (the job holding that
-  prompt) and `?ids=1` (ids only)
+  underscores that begins with a letter or a digit, minted when it gives
+  none and refused with 409 while a job on the same model still answers to
+  it). The answer then lists each one's `prompt_id` and queue `number`. The
+  listing narrows further with `?open=1` (jobs with work left),
+  `?settled=1` (jobs with a result; `&last=N` keeps the N that settled most
+  recently), `?prompt_id=ID` (the job holding that prompt) and `?ids=1`
+  (ids only)
   `POST /gpu/jobs/window {model, jobs: N | minutes: T}` holds render mode for
   somebody at the stack's own UI until N prompts complete or its queue sits
   empty T minutes; `DELETE /gpu/jobs/window` ends it. A window by N also
@@ -183,7 +185,11 @@ not defended.
     front that is down for a restart leaves its port to the first local
     user who binds it — so nothing meant for the front is ever sent to one,
     and nothing a front may say is believed on one. vramux serves its whole
-    API on its file as on its port
+    API on its file as on its port. The directory is kept mode 0700, and
+    refused if it, or anything above it, is somebody else's to replace: a
+    link, another user's, or under a directory others can write to that is
+    not sticky. Without it vramux serves its port as ever, and says that an
+    entry with a front will not be answered
   - `/m/{tag}/...` is handed to the front, on the front's file, with the
     caller named, so it answers as the front port does
   - the scheduler reaches the stack through the front (`/vramux/stack` on the

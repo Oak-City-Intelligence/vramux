@@ -1343,3 +1343,90 @@ async def test_a_job_queued_on_vramux_itself_is_in_the_fronts_history_under_the_
     assert list(listed) == [f"{job.id}-0"]
     one = await (await r.front.get(f"/history/{job.id}-0")).json()
     assert one == listed and one[f"{job.id}-0"]["status"]["status_str"] == "error"
+
+
+async def test_the_last_few_of_a_history_are_asked_for_without_the_rest(rig, monkeypatch):
+    r = await rig()
+    for _ in range(4):
+        await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    asked = []
+    real = r.fronts.core.jobs
+
+    async def jobs(tag, who, **narrow):
+        listed = await real(tag, who, **narrow)
+        asked.append((narrow, len(listed)))
+        return listed
+
+    monkeypatch.setattr(r.fronts.core, "jobs", jobs)
+    every = list(await (await r.front.get("/history")).json())
+    assert len(every) == 4 and asked == [({}, 4)]
+    asked.clear()
+    assert list(await (await r.front.get("/history?max_items=2")).json()) == every[-2:]
+    assert asked == [({"settled": 2}, 2)], "two entries wanted, two jobs drawn"
+    assert list(await (await r.front.get("/history?max_items=9")).json()) == every
+
+
+# ---- the two listeners ---------------------------------------------------------------------
+
+
+async def test_a_front_whose_socket_file_is_gone_listens_again(rig, monkeypatch, caplog):
+    r = await rig()
+    path = front_socket(r.port)
+    assert path.is_socket()
+    # The runtime directory is tidied under it. The port still answers its
+    # clients, but vramux can no longer reach the front, and nothing renders.
+    path.unlink()
+    job = r.store.submit(STACK, [GRAPH])
+    flip_now(r, monkeypatch)
+    await asyncio.sleep(0.2)
+    assert job.state == PENDING and (await r.front.get("/system_stats")).status == 200
+    caplog.set_level(logging.WARNING, logger="workflow_front.serve")
+    await r.fronts.sync()
+    assert path.is_socket() and "is gone; listening again" in caplog.text
+    await stopped_after_render(r)
+    assert job.state == DONE
+
+
+async def test_the_port_is_taken_first_and_the_socket_file_only_with_it(rig, caplog):
+    r = await rig(front=False)
+    path = front_socket(r.port)
+    caplog.set_level(logging.ERROR, logger="workflow_front.serve")
+    # Something else holds the port: the file is not touched, and it is said once.
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", r.port))
+    holder.listen(1)
+    try:
+        await r.fronts.sync()
+        await r.fronts.sync()
+        assert not path.exists()
+        assert caplog.text.count(f"cannot listen on front port {r.port}") == 1
+    finally:
+        holder.close()
+    # A file left by a front that is gone is replaced.
+    stale = socket.socket(socket.AF_UNIX)
+    stale.bind(str(path))
+    stale.close()
+    await r.fronts.sync()
+    assert (await r.behind.get(FRONT_STACK)).status == 200
+
+
+async def test_a_socket_file_another_front_answers_on_is_left_to_it(rig, caplog):
+    r = await rig(front=False)
+    path = front_socket(r.port)
+    # Another front of this user's is already answering for the entry.
+    other = socket.socket(socket.AF_UNIX)
+    other.bind(str(path))
+    other.listen(1)
+    caplog.set_level(logging.ERROR, logger="workflow_front.serve")
+    try:
+        await r.fronts.sync()
+        assert "is already answered by another front" in caplog.text
+        with pytest.raises(aiohttp.ClientConnectorError):
+            await r.front.get("/system_stats")       # and the port is let go again
+        probe = socket.socket(socket.AF_UNIX)
+        probe.connect(str(path))                     # the other one still has its file
+        probe.close()
+    finally:
+        other.close()

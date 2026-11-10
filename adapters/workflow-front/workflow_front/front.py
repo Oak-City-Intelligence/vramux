@@ -457,16 +457,20 @@ class Front:
                 if resp is not None:
                     return resp
             return web.json_response({})
-        merged = self.history_entries(await ask.workflows())
+        try:
+            most = int(request.query.get("max_items", 0))
+        except ValueError:
+            most = 0
+        # Asked for the last few, only the last few jobs are drawn: whatever
+        # of ours is among the last `most` entries is in the last `most` jobs
+        # that settled, each of which has at least one entry.
+        merged = self.history_entries(
+            await ask.workflows(settled=most) if 0 < most < 10**9 else await ask.workflows())
         if base is not None:
             server = await self.standin._get_json(f"{base}{rest}")
             if isinstance(server, dict):
                 for pid, entry in server.items():
                     merged.setdefault(pid, entry)
-        try:
-            most = int(request.query.get("max_items", 0))
-        except ValueError:
-            most = 0
         if most > 0:
             merged = dict(list(merged.items())[-most:])
         return web.json_response(merged)
