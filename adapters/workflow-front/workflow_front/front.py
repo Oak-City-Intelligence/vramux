@@ -30,13 +30,14 @@ Every route is served with and without the `/api` prefix, as the server
 itself does. Who may be answered is vramux's to say: each request is put to
 it in its caller's name before anything is answered (`core.py`).
 
-The same port has a second side, for vramux's scheduler alone
-(`/vramux/stack`, answered only to the user this front runs as). The
-scheduler reaches the stack through it, which is how this front sees every
-prompt go in and every result come out: held uploads are replayed before the
-first, and a finished prompt's outputs are copied before its history entry
-is handed back, so vramux never calls a prompt done whose files are not
-kept.
+Beside its port, each entry's front listens on a socket file only its own
+user can open (`private.py`). That is vramux's way in, and nobody else's.
+`/m/{tag}/...` arrives there, handed on with the name of whoever asked
+vramux, and is answered as on the port. And vramux's scheduler reaches the
+stack through it (`/vramux/stack`), which is how this front sees every prompt
+go in and every result come out: held uploads are replayed before the first,
+and a finished prompt's outputs are copied before its history entry is
+handed back, so vramux never calls a prompt done whose files are not kept.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -52,7 +54,8 @@ import aiohttp
 from aiohttp import web
 
 from .core import SELF, Away, Core
-from .peers import FOR_UID, PeerUids, describe
+from .peers import FOR_UID, PeerUids, describe, named_uid
+from .private import private
 from .standin import StandIn, _plain_name, _plain_subfolder, outputs_of, without_outputs
 from .validate import validate
 from .workflow import Refused, convert, is_saved_workflow
@@ -74,9 +77,9 @@ RETRY_AFTER_S = 30
 # come up, and re-reads the queue it reports.
 _WS_POLL = 1.0
 
-# The scheduler's side of the port, as vramux's scheduler spells it: `GET`
-# asks whether this front is there, `DELETE` says the stack is about to
-# stop, and anything below it is for the stack itself. Each request names
+# The scheduler's side, on the socket file, as vramux's scheduler spells it:
+# `GET` asks whether this front is there, `DELETE` says the stack is about
+# to stop, and anything below it is for the stack itself. Each request names
 # the stack's address and the moment its render began.
 FRONT_STACK = "/vramux/stack"
 UPSTREAM_HEADER = "X-Vramux-Upstream"
@@ -215,6 +218,16 @@ def _status(job: dict, wf: dict) -> Dict[str, Any]:
     ]}
 
 
+def _mark(extra_data) -> Optional[dict]:
+    """The scheduler's mark in a prompt's `extra_data`: which job, and which
+    workflow of it, the prompt is. None when there is none to read."""
+    mark = extra_data.get("vramux") if isinstance(extra_data, dict) else None
+    if isinstance(mark, dict) and isinstance(mark.get("job"), str) \
+            and isinstance(mark.get("workflow"), int) and not isinstance(mark["workflow"], bool):
+        return mark
+    return None
+
+
 def _ids(rows) -> set:
     """The prompt ids on one of the stack's queue lists."""
     return {row[1] for row in rows or [] if isinstance(row, list) and len(row) > 1}
@@ -247,9 +260,18 @@ class _Ask:
 
     @property
     def uid(self) -> Optional[int]:
-        """The caller's uid, looked up once."""
+        """The caller's uid, found once.
+
+        On the port, the owner of the socket the request came from, and no
+        header is believed. On this front's socket file it is vramux handing
+        a request on: the user it names, nobody when what it names is not a
+        uid, and vramux's own user — this one — when it names no one."""
         if self._uid is _UNSET:
-            self._uid = self.front.identity.uid_of(self.request)
+            if private(self.request):
+                named = self.request.headers.get(FOR_UID)
+                self._uid = named_uid(named) if named is not None else os.getuid()
+            else:
+                self._uid = self.front.identity.uid_of(self.request)
         return self._uid
 
     def who(self) -> Any:
@@ -285,9 +307,11 @@ class _Ask:
         view = await self.look()
         return view.get("upstream") if view else None
 
-    async def workflows(self, prompts: bool = False) -> List[Tuple[dict, dict]]:
-        """Every (job, workflow) on this entry, oldest job first."""
-        jobs = await self.front.core.jobs(self.front.tag, self.who(), prompts=prompts)
+    async def workflows(self, **narrow) -> List[Tuple[dict, dict]]:
+        """Each (job, workflow) on this entry, oldest job first. Narrowed as
+        `Core.jobs` narrows: a client polls, and what it polls for is drawn
+        afresh every time, so no more is asked for than the answer needs."""
+        jobs = await self.front.core.jobs(self.front.tag, self.who(), **narrow)
         return [(j, w) for j in jobs for w in j.get("workflows") or []]
 
 
@@ -311,6 +335,7 @@ class Front:
         self._keeping: Dict[str, asyncio.Task] = {}   # prompt id -> its outputs being copied
         self._kept: Dict[str, dict] = {}              # prompt id -> its entry, as handed back
         self._answered: Dict[str, str] = {}           # the stack's id -> the client's
+        self._marks: Dict[str, dict] = {}             # the stack's id -> the job it runs as
 
     def app(self) -> web.Application:
         app = web.Application(client_max_size=64 * 1024 * 1024)
@@ -329,7 +354,10 @@ class Front:
     async def handle(self, request: web.Request) -> web.StreamResponse:
         rest = "/" + request.match_info.get("path", "")
         if (rest == FRONT_STACK or rest.startswith(FRONT_STACK + "/")) \
-                and self.identity.is_operator(request):
+                and private(request) and FOR_UID not in request.headers:
+            # vramux's scheduler, speaking for itself. What vramux hands on
+            # for somebody else comes named, and is a client's request
+            # whatever path it asks for.
             return await self.scheduler_side(request, rest[len(FRONT_STACK):])
         ask = _Ask(self, request)
         try:
@@ -381,7 +409,7 @@ class Front:
     # ---- answered from vramux's jobs, either way --------------------------------
 
     async def queue(self, ask: _Ask, base: Optional[str]) -> Dict[str, list]:
-        workflows = await ask.workflows(prompts=True)
+        workflows = await ask.workflows(prompts=True, open=True)
         running = [_row(j, w) for j, w in workflows if w["state"] == RUNNING]
         pending = [_row(j, w) for j, w in workflows if w["state"] == PENDING]
         if base is None:
@@ -419,9 +447,9 @@ class Front:
     async def history(self, ask: _Ask, route: str, base: Optional[str],
                       rest: str) -> web.StreamResponse:
         request = ask.request
-        ours = self.history_entries(await ask.workflows())
         if route.startswith("/history/"):
             pid = route[len("/history/"):]
+            ours = self.history_entries(await ask.workflows(prompt_id=pid))
             if pid in ours:
                 return web.json_response({pid: ours[pid]})
             if base is not None:
@@ -429,7 +457,7 @@ class Front:
                 if resp is not None:
                     return resp
             return web.json_response({})
-        merged = dict(ours)
+        merged = self.history_entries(await ask.workflows())
         if base is not None:
             server = await self.standin._get_json(f"{base}{rest}")
             if isinstance(server, dict):
@@ -449,7 +477,7 @@ class Front:
         if not _plain_name(filename) or not _plain_subfolder(subfolder):
             return None
         # Only a job vramux still keeps has copies to serve.
-        jobs = await self.core.jobs(self.tag, ask.who())
+        jobs = await self.core.jobs(self.tag, ask.who(), ids=True)
         found = self.standin.find_file(self.tag, filename, subfolder, q.get("type", "output"),
                                        [j["id"] for j in jobs])
         if found is None:
@@ -597,11 +625,13 @@ class Front:
 
     async def _cancel(self, ask: _Ask, pid: str) -> bool:
         """Cancel the prompt a client knows as `pid` if it has not started."""
-        for job, wf in await ask.workflows():
+        for job, wf in await ask.workflows(prompt_id=pid):
             front = wf.get("front") or {}
             if pid in (front.get("prompt_id"), wf.get("prompt_id")):
-                return wf["state"] == PENDING and \
-                    await self.core.cancel(job["id"], wf["index"], ask.who())
+                if wf["state"] != PENDING:
+                    return False
+                row = await self.core.cancel(job["id"], wf["index"], ask.who())
+                return row is not None and row.get("state") == CANCELLED
         return False
 
     async def _read_json(self, request: web.Request) -> Any:
@@ -622,19 +652,28 @@ class Front:
         what it already has."""
         body = await self._read_json(ask.request)
         if isinstance(body, dict):
-            base = await ask.up()
-            # What the stack will drop: its pending rows, never its running one.
-            on_stack = _ids((await self._stack_queue(base)).get("queue_pending"))
             named = {p for p in body.get("delete") or [] if isinstance(p, str)}
-            for job, wf in await ask.workflows():
+            on_stack: Optional[set] = None
+            for job, wf in await ask.workflows(open=True):
                 pid = _id(job, wf)
                 if not (body.get("clear") or pid in named or wf.get("prompt_id") in named):
                     continue
-                if wf["state"] == PENDING:
-                    await self.core.cancel(job["id"], wf["index"], ask.who())
-                elif wf["state"] == RUNNING and (pid in on_stack
-                                                 or wf.get("prompt_id") in on_stack):
-                    await self.core.cancel(job["id"], wf["index"], ask.who(), withdrawn=True)
+                state, stack_id = wf["state"], wf.get("prompt_id")
+                if state == PENDING:
+                    row = await self.core.cancel(job["id"], wf["index"], ask.who())
+                    if row is not None and row.get("state") == RUNNING:
+                        # Handed to the stack between the listing and the
+                        # cancel: it is the stack's now, and what the stack
+                        # has is read again, after the handing over.
+                        state, stack_id, on_stack = RUNNING, row.get("prompt_id"), None
+                if state == RUNNING:
+                    if on_stack is None:
+                        # What the stack will drop: its pending rows, never
+                        # its running one.
+                        on_stack = _ids((await self._stack_queue(await ask.up()))
+                                        .get("queue_pending"))
+                    if pid in on_stack or stack_id in on_stack:
+                        await self.core.cancel(job["id"], wf["index"], ask.who(), withdrawn=True)
         return await self._pass_on(ask, rest)
 
     async def interrupt(self, ask: _Ask, rest: str) -> web.StreamResponse:
@@ -696,7 +735,8 @@ class Front:
 
     async def _remaining(self, ask: _Ask) -> int:
         """Prompts queued or running on this entry."""
-        return sum(1 for _j, w in await ask.workflows() if w["state"] in (PENDING, RUNNING))
+        return sum(1 for _j, w in await ask.workflows(open=True)
+                   if w["state"] in (PENDING, RUNNING))
 
     async def stopped(self, ask: _Ask, method: str, route: str) -> web.Response:
         snap = self.standin.snapshot(self.tag)
@@ -845,8 +885,14 @@ class Front:
 
         async def stack_gone() -> None:
             # The stop closes the stack's socket, but the bridge does not
-            # rely on it: the scheduler stopping the stack ends it.
-            while await self._up(ask) is not None:
+            # rely on it: the scheduler stopping the stack ends it. vramux
+            # not answering says nothing either way, and ends nothing.
+            while True:
+                try:
+                    if await ask.up() is None:
+                        return
+                except Away:
+                    pass
                 await asyncio.sleep(_WS_POLL)
 
         tasks = [asyncio.create_task(to_client()), asyncio.create_task(to_stack()),
@@ -885,10 +931,15 @@ class Front:
                 return web.json_response({"model": self.tag, "stopping": True})
             return web.json_response({"model": self.tag, "front": "workflow"})
         upstream = (request.headers.get(UPSTREAM_HEADER) or "").rstrip("/")
-        if not upstream:
-            return web.json_response(
-                {"error": f"{UPSTREAM_HEADER} must name the stack's address"}, status=400)
-        await self._stack_up(upstream, request.headers.get(SINCE_HEADER) or upstream)
+        since = request.headers.get(SINCE_HEADER)
+        if not upstream or not since:
+            # Not something the stack said, so not a verdict on a prompt:
+            # without both there is no stack to reach and no render to tell
+            # from the last.
+            log.error("%s: a scheduler request named no %s", self.tag,
+                      UPSTREAM_HEADER if not upstream else SINCE_HEADER)
+            return self._unreached()
+        await self._stack_up(upstream, since)
         method = request.method
         if method == "POST" and sub == "/prompt":
             return await self._prompt_in(request, upstream)
@@ -927,6 +978,7 @@ class Front:
         self._keeping.clear()
         self._kept.clear()
         self._answered.clear()
+        self._marks.clear()
 
     async def _stack_json(self, method: str, url: str, **kw) -> Optional[Tuple[int, bytes, Any]]:
         """(status, raw body, parsed body or None), or None if unreachable."""
@@ -959,10 +1011,15 @@ class Front:
             return self._unreached()
         status, body, answer = got
         if status == 200 and isinstance(answer, dict) and answer.get("prompt_id") \
-                and isinstance(sent, dict) and isinstance(sent.get("prompt_id"), str):
-            # The id its client was answered with, should the stack have
-            # queued it under another.
-            self._answered[str(answer["prompt_id"])] = sent["prompt_id"]
+                and isinstance(sent, dict):
+            pid = str(answer["prompt_id"])
+            if isinstance(sent.get("prompt_id"), str):
+                # The id its client was answered with, should the stack have
+                # queued it under another.
+                self._answered[pid] = sent["prompt_id"]
+            mark = _mark(sent.get("extra_data"))
+            if mark is not None:
+                self._marks[pid] = mark
         return self._relay(status, body)
 
     async def _history_out(self, upstream: str, pid: str) -> web.Response:
@@ -996,12 +1053,13 @@ class Front:
         rows = outputs_of(entry)
         if not rows:
             return entry
-        # The scheduler's mark on the prompt says which job it ran as.
+        # The scheduler's mark on the prompt says which job it ran as: seen
+        # going in, and, for a prompt that went in before this process
+        # started, read back from the stack's own record of it.
         row = entry.get("prompt")
-        mark = row[3].get("vramux") if isinstance(row, list) and len(row) > 3 \
-            and isinstance(row[3], dict) else None
-        if not (isinstance(mark, dict) and isinstance(mark.get("job"), str)
-                and isinstance(mark.get("workflow"), int)):
+        mark = self._marks.get(pid) or _mark(
+            row[3] if isinstance(row, list) and len(row) > 3 else None)
+        if mark is None:
             log.warning("%s: prompt %s does not say which job it is; its outputs are not kept",
                         self.tag, pid)
             missing = rows

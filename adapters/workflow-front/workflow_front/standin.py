@@ -325,7 +325,9 @@ class StandIn:
     def forget_job(self, tag: str, job_id: str) -> None:
         """Drop a forgotten job's copies, off the event loop when there is one:
         a job's outputs can be a lot of files."""
-        path = self.root / _safe(tag) / "outputs" / _safe(job_id)
+        self._forget(self.root / _safe(tag) / "outputs" / _safe(job_id))
+
+    def _forget(self, path: Path) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -335,28 +337,34 @@ class StandIn:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
-    def sweep(self, tag: str, kept: Iterable[str], asked: float) -> int:
-        """Drop the copies of every job on `tag` that vramux no longer keeps.
+    def sweep(self, kept: Iterable[str], asked: float) -> int:
+        """Drop the copies of every job vramux no longer keeps, whichever
+        entry it ran on.
 
         `kept` is the ids of the jobs it does keep, as it listed them at wall
         time `asked`. A copy filed since then belongs to a job that listing
         could not have named yet, and is left alone. Returns how many jobs'
         copies went."""
-        outputs = self.root / _safe(tag) / "outputs"
-        if not outputs.is_dir():
+        if not self.root.is_dir():
             return 0
         kept = {_safe(job_id) for job_id in kept}
         dropped = 0
-        for job_dir in outputs.iterdir():
-            if job_dir.name in kept:
-                continue
+        for outputs in self.root.glob("*/outputs"):
             try:
-                if job_dir.stat().st_mtime >= asked:
-                    continue
-            except OSError:
+                job_dirs = list(outputs.iterdir())
+            except OSError as exc:
+                log.warning("cannot list %s: %s", outputs, exc)
                 continue
-            self.forget_job(tag, job_dir.name)
-            dropped += 1
+            for job_dir in job_dirs:
+                if job_dir.name in kept:
+                    continue
+                try:
+                    if job_dir.stat().st_mtime >= asked:
+                        continue
+                except OSError:
+                    continue
+                self._forget(job_dir)
+                dropped += 1
         return dropped
 
     # ---- snapshots ------------------------------------------------------------

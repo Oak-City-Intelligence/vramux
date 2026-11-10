@@ -72,7 +72,7 @@ def test_a_real_loopback_connection_is_owned_by_this_process_uid():
             s.close()
 
 
-# ---- a forwarder names its caller ------------------------------------------------
+# ---- a name in a header -------------------------------------------------------------
 
 
 class _Transport:
@@ -89,34 +89,27 @@ class _Request(dict):
         self.headers = headers or {}
 
 
-def _ids(peer_uid: int, operator: int = 1000) -> PeerUids:
-    table = HEADER + row("0100007F:9C40", "0100007F:1FFC", "01", peer_uid)
-    return PeerUids(reader=lambda p: table if p.endswith("tcp") else HEADER, operator=operator)
-
-
-def test_vramuxs_own_user_is_believed_about_whom_it_forwards_for():
+def test_on_a_port_a_caller_is_its_sockets_owner_whatever_it_says():
     from vramux.peers import FOR_UID
 
-    ids = _ids(peer_uid=1000)
-    assert ids.uid_of(_Request({FOR_UID: "1003"})) == 1003
-    assert ids.uid_of(_Request()) == 1000, "naming nobody, it is itself"
-    # What is not a uid names nobody. Never the forwarder: a front that
-    # could not find its caller must not be answered as vramux's own user.
-    for nobody in ("unknown", "", " ", "-1", "1e3", "0x3eb", "1003 0"):
-        assert ids.uid_of(_Request({FOR_UID: nobody})) is None, nobody
-    assert ids.is_operator(_Request())
-    assert not ids.is_operator(_Request({FOR_UID: "1003"})), "it speaks for somebody else"
+    # Naming a user is for a front, on vramux's socket file. On a port the
+    # header is not read: not from a stranger, not from root, and not from
+    # the user vramux itself runs as.
+    for owner in (1000, 1001, 0, os.getuid()):
+        table = HEADER + row("0100007F:9C40", "0100007F:1FFC", "01", owner)
+        ids = PeerUids(reader=lambda p: table if p.endswith("tcp") else HEADER)
+        assert ids.uid_of(_Request({FOR_UID: "1003"})) == owner
+        assert ids.uid_of(_Request()) == owner
 
 
-def test_a_name_from_anybody_else_is_ignored():
-    from vramux.peers import FOR_UID
+def test_what_is_not_a_uid_names_nobody():
+    from vramux.peers import named_uid
 
-    for stranger in (1001, 0):
-        ids = _ids(peer_uid=stranger)
-        assert ids.uid_of(_Request({FOR_UID: "1003"})) == stranger
-        assert not ids.is_operator(_Request())
-    # And from vramux's own user too, where nothing forwards (no entry has a front).
-    assert _ids(peer_uid=1000).uid_of(_Request({FOR_UID: "1003"}), forwarded=False) == 1000
+    assert named_uid("1003") == 1003 and named_uid(" 0 ") == 0
+    # A front that could not find its caller says so, and is answered as
+    # nobody: never as itself.
+    for nobody in ("unknown", "", " ", "-1", "1e3", "0x3eb", "1003 0", "٣", "9" * 5000):
+        assert named_uid(nobody) is None, nobody[:20]
 
 
 def test_a_uid_is_named_the_way_it_is_read_back():

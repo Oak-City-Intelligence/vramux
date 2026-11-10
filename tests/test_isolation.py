@@ -59,3 +59,18 @@ async def test_startup_with_a_docker_model_stops_nothing_real(no_live_config, tm
     assert calls and calls[0].startswith("compose -f ")
     # The shim did its job; clear the log so the guard does not fail this test.
     os.remove(no_live_config)
+
+
+def test_no_test_can_reach_the_socket_files_of_the_machine_it_runs_on():
+    # vramux and a front answer each other on socket files under the user's
+    # runtime directory. Under the suite that directory is the test's own,
+    # so nothing here binds, replaces or connects to a live one.
+    from vramux import private
+
+    run = private.run_dir().resolve()
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        assert Path(runtime).resolve() not in run.parents, run
+    assert CHECKOUT not in run.parents
+    assert private.own_socket(11434).parent == private.run_dir()
+    assert len(str(private.front_socket(65535))) < 100, "short enough to be a socket's path"

@@ -65,11 +65,22 @@ IMAGE_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"RIFF", b"GIF8")
 # since a fake cannot read the kernel's socket table for a sudo'd caller.
 _FAKE_USER = os.environ.get("STANDIN_PROOF_FAKE_USER")
 
-# Tests only: name the user each request is for, the way a front names its
-# caller to vramux. Both believe it from their own user and from nobody
-# else, so this runs the proof against the real programs, as the user they
-# run as, with no sudo and no second account.
-_FOR_UID = os.environ.get("STANDIN_PROOF_FOR_UID")
+# Tests only: the loopback address every request is sent from. vramux and
+# the front tell callers apart by who owns the connecting socket, read from
+# the kernel's table; a test that stands in for that table can then say who
+# owns a socket by where it comes from, and run the proof as two users with
+# no sudo and no second account.
+_SOURCE = os.environ.get("STANDIN_PROOF_SOURCE")
+if _SOURCE:
+    from http.client import HTTPConnection as _HTTPConnection
+
+    class _From(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(
+                lambda host, **kw: _HTTPConnection(host, source_address=(_SOURCE, 0), **kw),
+                req)
+
+    urllib.request.install_opener(urllib.request.build_opener(_From))
 
 
 # ---- reporting ----------------------------------------------------------------
@@ -106,8 +117,6 @@ def request(method: str, url: str, body=None, *, timeout: float = 30.0,
         req.add_header("Content-Type", ctype)
     if _FAKE_USER:
         req.add_header("X-Fake-User", _FAKE_USER)
-    if _FOR_UID:
-        req.add_header("X-Vramux-For-Uid", _FOR_UID)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read(), dict(resp.headers)

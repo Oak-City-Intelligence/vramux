@@ -30,10 +30,11 @@ flip can answer.
 An entry with a `front_port` has a front: a separate process that answers the
 stack's own API to its clients whether the stack runs or not. Such a stack
 runs only for queued work — it is stopped at every flip back — and the
-scheduler reaches it through that front (`FRONT_STACK`), so the front sees
-each prompt go in and each result come out and can keep what its clients
-will ask it for once the stack is gone. The front is asked whether it is
-there before the card moves for it, and told before its stack is stopped.
+scheduler reaches it through that front (`FRONT_STACK`, on the front's socket
+file: `private.py`), so the front sees each prompt go in and each result come
+out and can keep what its clients will ask it for once the stack is gone.
+The front is asked whether it is there before the card moves for it, and
+told before its stack is stopped.
 """
 
 from __future__ import annotations
@@ -44,11 +45,12 @@ import logging
 import statistics
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import aiohttp
 
 from .jobs import MAX_ATTEMPTS, RUNNING, Job, JobStore, Workflow, _iso
+from .private import front_socket
 from .registry import ModelRegistry, ModelSpec
 from .residency import ResidencyArbiter
 
@@ -112,11 +114,12 @@ _HTTP_TIMEOUT = 60.0
 # carries is looked for before anything is submitted again.
 _PROMPT_TIMEOUT = 60.0
 
-# Where a front answers the scheduler, on its own port: `GET` says it is
+# Where a front answers the scheduler, on its socket file: `GET` says it is
 # there, `DELETE` tells it its stack is about to stop, and anything below it
 # is the stack itself, forwarded. Each request names the stack's real address
 # and the moment this render began, so the front needs to ask nobody.
 FRONT_STACK = "/vramux/stack"
+FRONT_STACK_URL = "http://front" + FRONT_STACK
 UPSTREAM_HEADER = "X-Vramux-Upstream"
 SINCE_HEADER = "X-Vramux-Since"
 
@@ -137,9 +140,6 @@ FRONT_STOP_WAIT = 6.0
 _FRONT_PATIENCE = 20.0
 _FRONT_POLL = 0.5
 
-
-def front_stack_url(spec: ModelSpec) -> str:
-    return f"http://127.0.0.1:{spec.front_port}{FRONT_STACK}"
 
 
 class _Lost(Exception):
@@ -223,11 +223,19 @@ class Scheduler:
         # Wall time the render in progress began, None in llm mode. A front
         # tells one render of its stack from the next by it.
         self.render_since: Optional[float] = None
-        # What every request of this render to a fronted stack carries, and
-        # the entry whose front they go through.
+        # What every request of this render to a fronted stack carries, the
+        # entry whose front they go through, and the session they go on.
         self._via: Dict[str, str] = {}
         self._through: Optional[ModelSpec] = None
-        self._front_away_logged = False
+        self._client: Optional[aiohttp.ClientSession] = None
+        # One session per front, on its socket file.
+        self._fronts: Dict[int, aiohttp.ClientSession] = {}
+        # Entries whose front did not answer, by tag: the monotonic time each
+        # is next asked. Only that entry waits meanwhile.
+        self._away: Dict[str, float] = {}
+        self._away_logged: set = set()
+        # Renders in a row that lost their stack.
+        self._lost = 0
         self.window: Optional[Dict[str, Any]] = None
         self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
@@ -274,6 +282,9 @@ class Scheduler:
         if self._session is not None:
             await self._session.close()
             self._session = None
+        for session in self._fronts.values():
+            await session.close()
+        self._fronts.clear()
         await self.store.flush()
 
     def wake(self) -> None:
@@ -302,29 +313,45 @@ class Scheduler:
             return None
         return self.arbiter.upstream_for(tag)
 
+    def _front_session(self, spec: ModelSpec) -> aiohttp.ClientSession:
+        """The session that reaches `spec`'s front, on its socket file: a
+        file only vramux's own user can open, so what is sent there goes to
+        a process of that user, whoever may be listening on the port."""
+        session = self._fronts.get(spec.front_port)
+        if session is None or session.closed:
+            session = self._fronts[spec.front_port] = aiohttp.ClientSession(
+                connector=aiohttp.UnixConnector(path=str(front_socket(spec.front_port))),
+                timeout=aiohttp.ClientTimeout(total=_HTTP_TIMEOUT),
+            )
+        return session
+
     def _stack(self, spec: ModelSpec) -> str:
         """Where this render's requests to `spec`'s stack go: the stack, or
         for a fronted entry its front, told where the stack is."""
         upstream = self.arbiter.upstream_for(spec.tag)
         if spec.front_port is None:
-            self._via, self._through = {}, None
+            self._via, self._through, self._client = {}, None, self._session
             return upstream
         self._via = {UPSTREAM_HEADER: upstream, SINCE_HEADER: repr(self.render_since)}
-        self._through = spec
-        return front_stack_url(spec)
+        self._through, self._client = spec, self._front_session(spec)
+        return FRONT_STACK_URL
 
-    async def _front_answers(self, spec: ModelSpec) -> bool:
+    async def front_answers(self, spec: ModelSpec) -> bool:
         """Whether `spec`'s front is there. Asked before the card moves: a
         stack whose front is away would be started with nobody to keep what
         it renders, and stopped with its results still on it."""
-        assert self._session is not None
         try:
-            async with self._session.get(
-                front_stack_url(spec), timeout=aiohttp.ClientTimeout(total=_FRONT_PROBE),
+            async with self._front_session(spec).get(
+                FRONT_STACK_URL, timeout=aiohttp.ClientTimeout(total=_FRONT_PROBE),
             ) as resp:
                 return resp.status == 200
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return False
+
+    def _front_away(self, spec: ModelSpec, now: float) -> bool:
+        """Whether `spec`'s front did not answer, and is not due to be asked
+        again yet."""
+        return spec.front_port is not None and now < self._away.get(spec.tag, 0.0)
 
     async def _front_returns(self) -> bool:
         """A request of this render found no front to connect to. Wait for
@@ -337,7 +364,7 @@ class Scheduler:
         deadline = time.monotonic() + _FRONT_PATIENCE
         while time.monotonic() < deadline:
             await asyncio.sleep(_FRONT_POLL)
-            if await self._front_answers(spec):
+            if await self.front_answers(spec):
                 log.info("%s: its front is back; the render goes on", spec.tag)
                 return True
         return False
@@ -345,14 +372,13 @@ class Scheduler:
     async def _front_stopping(self, spec: ModelSpec) -> None:
         """Tell a front its stack is about to stop and wait, a bounded time,
         for it to finish what it is reading from it."""
-        assert self._session is not None
         try:
-            async with self._session.delete(
-                front_stack_url(spec), headers=self._via,
+            async with self._front_session(spec).delete(
+                FRONT_STACK_URL, headers=self._via,
                 timeout=aiohttp.ClientTimeout(total=FRONT_STOP_WAIT),
             ) as resp:
                 await resp.read()
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
             log.info("%s: its front did not answer the stop notice (%s)", spec.tag, exc)
 
     # ---- the window -----------------------------------------------------------
@@ -415,6 +441,10 @@ class Scheduler:
         wall = time.time()
         candidates = []
         for spec in self._job_specs():
+            if self._front_away(spec, now):
+                # Its front is not there to hand the work to. Its jobs keep
+                # their place; another model's are not made to wait for it.
+                continue
             open_jobs = self.store.open_jobs(spec.tag)
             if open_jobs:
                 candidates.append((open_jobs[0].created, spec, open_jobs))
@@ -461,15 +491,25 @@ class Scheduler:
 
     async def _render(self, spec: ModelSpec, trigger: str) -> None:
         if spec.front_port is not None:
-            if not await self._front_answers(spec):
-                # Nothing has moved, so asking again soon costs nothing.
-                self._not_before = time.monotonic() + _FRONT_RETRY
-                if not self._front_away_logged:
-                    self._front_away_logged = True
+            if not await self.front_answers(spec):
+                # Nothing has moved, so asking again soon costs nothing, and
+                # only this entry is held back for it.
+                self._away[spec.tag] = time.monotonic() + _FRONT_RETRY
+                if spec.tag not in self._away_logged:
+                    self._away_logged.add(spec.tag)
                     log.warning("%s: its front (127.0.0.1:%d) is not answering — the card "
                                 "stays where it is until it does", spec.tag, spec.front_port)
+                if self.window is not None and self.window["model"] == spec.tag:
+                    # A window is for somebody at the stack's UI, which is the
+                    # front's address. Left open it would keep every other
+                    # render waiting, and move the card whenever a front
+                    # appeared, long after whoever asked had gone.
+                    self.window = None
+                    log.warning("render window on %s closed: its front is not answering",
+                                spec.tag)
                 return
-            self._front_away_logged = False
+            self._away.pop(spec.tag, None)
+            self._away_logged.discard(spec.tag)
         pending = self._pending_workflows(spec.tag)
         # The drain runs what was pending when the flip was decided, and no
         # more: a steady trickle of submits must not hold the language models
@@ -510,8 +550,15 @@ class Scheduler:
         reason = "drained"
         try:
             reason = await self._drain(spec, batch)
+            self._lost = 0
         except _Lost as exc:
             reason = f"lost the stack: {exc}"
+            # Counted across renders, not flips: the stack came up each
+            # time, so the flips themselves succeeded, and a stack that is
+            # lost every time it comes up would otherwise take the card from
+            # the language models every half minute for ever.
+            self._lost += 1
+            self._failures = self._lost - 1
             self._failed()
         finally:
             released = time.monotonic()
@@ -530,7 +577,7 @@ class Scheduler:
             self.arbiter.release_render()
             self.mode, self.render_model = LLM, None
             self.render_since = None
-            self._via, self._through = {}, None
+            self._via, self._through, self._client = {}, None, None
             log.info("render over on %s (%s); %d request(s) were parked",
                      spec.tag, reason, parked)
             self._watch = asyncio.create_task(self._time_to_llm(spec.tag, released, parked))
@@ -677,20 +724,32 @@ class Scheduler:
         # Persisted before the POST: a crash between the two reads as running
         # with no prompt id, which is resubmitted, never silently dropped.
         self.store.mark_running(job, wf)
-        assert self._session is not None
-        try:
-            async with self._session.post(
-                f"{base}/prompt",
-                json=self._prompt_body(job, wf), headers=self._via,
-                timeout=aiohttp.ClientTimeout(total=_PROMPT_TIMEOUT),
-            ) as resp:
-                raw = await resp.read()
-                status = resp.status
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            # No answer at all: the stack may be gone, or may have the prompt.
-            if await self._adopt(base, job, wf):
-                return
-            raise _Lost(f"POST /prompt failed: {exc}") from None
+        client = self._client or self._session
+        assert client is not None
+        for sending in (1, 2):
+            try:
+                async with client.post(
+                    f"{base}/prompt",
+                    json=self._prompt_body(job, wf), headers=self._via,
+                    timeout=aiohttp.ClientTimeout(total=_PROMPT_TIMEOUT),
+                ) as resp:
+                    raw = await resp.read()
+                    status = resp.status
+                break
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                # No answer at all: the stack may be gone, or may have the
+                # prompt.
+                if await self._adopt(base, job, wf):
+                    return
+                # Through a front that went away under the request and is
+                # back — looking for the prompt just reached the stack
+                # through it — and the stack has no trace of it: it never
+                # got there. It is sent once more, and that is still the
+                # same submission.
+                if sending == 2 or self._through is None \
+                        or isinstance(exc, asyncio.TimeoutError) \
+                        or not isinstance(exc, aiohttp.ClientConnectionError):
+                    raise _Lost(f"POST /prompt failed: {exc}") from None
         if status in _NOT_REACHED:
             # A gateway's answer, not the stack's: what sits between (a
             # front) could not reach it. The same as no answer at all.
@@ -855,11 +914,12 @@ class Scheduler:
         log.info("job %s workflow %d done, %d output(s)", job.id, wf.index, len(outputs))
 
     async def _get_json(self, url: str) -> Any:
-        assert self._session is not None
+        client = self._client or self._session
+        assert client is not None
         waited = False
         while True:
             try:
-                async with self._session.get(url, headers=self._via) as resp:
+                async with client.get(url, headers=self._via) as resp:
                     if resp.status != 200:
                         raise _Lost(f"GET {url} answered {resp.status}")
                     return await resp.json(content_type=None)
@@ -877,7 +937,7 @@ class Scheduler:
 
     async def _locate(self, base: str, prompt_id: str):
         """A prompt's history entry (dict), "queued", or "absent"."""
-        history = await self._get_json(f"{base}/history/{prompt_id}")
+        history = await self._get_json(f"{base}/history/{quote(prompt_id, safe='')}")
         if isinstance(history, dict) and isinstance(history.get(prompt_id), dict):
             return history[prompt_id]
         queue = await self._get_json(f"{base}/queue")

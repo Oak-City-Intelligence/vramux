@@ -1,10 +1,10 @@
 """vramux's side of a front: what it offers the process that answers for a
 stack on its `front_port`, and what it asks of it.
 
-The front here is the least one that keeps the contract: it says it is
-there, hears that its stack is stopping, and forwards the scheduler's
-requests to the address they name. vramux knows nothing more about a front
-than this file shows.
+The front here is the least one that keeps the contract: on its socket file
+it says it is there, hears that its stack is stopping, and forwards the
+scheduler's requests to the address they name. vramux knows nothing more
+about a front than this file shows.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import socket
+import time
 
 import aiohttp
 import pytest
@@ -22,9 +23,11 @@ from aiohttp.test_utils import TestClient, TestServer
 from vramux import residency, scheduler as sched_mod
 from vramux.jobs import CANCELLED, DONE, PENDING, RUNNING, JobStore
 from vramux.peers import FOR_UID
+from vramux.private import front_socket, own_socket
 from vramux.router import make_app
 from vramux.scheduler import FRONT_STACK, RENDER, SINCE_HEADER, UPSTREAM_HEADER, Scheduler
 
+from conftest import Private, serve_privately
 from test_residency import spec
 from test_scheduler import STACK, FakeStack, Reg, StackArbiter, stack_spec, until
 
@@ -44,13 +47,22 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+class BothStacks(StackArbiter):
+    """Every jobs model here is the one fake workflow server."""
+
+    def upstream_for(self, tag: str) -> str:
+        return self._stack_url if tag in (STACK, OTHER) else super().upstream_for(tag)
+
+
 class MinimalFront:
-    """The scheduler's side of a front port, and nothing else."""
+    """vramux's side of a front, on its socket file, and nothing else."""
 
     def __init__(self) -> None:
         self.seen = []          # (method, path below FRONT_STACK, headers) of each request
-        self.clients = []       # (path, the uid vramux named) of each request handed on
+        self.clients = []       # (path and query as sent, the uid vramux named) handed on
         self.unreached = False  # answer as a front whose stack does not
+        self.drop_prompts = 0   # how many POST /prompt to take and never answer
+        self.on_stop = None     # called when told the stack is about to stop
         self.session = None
 
     def app(self) -> web.Application:
@@ -61,7 +73,10 @@ class MinimalFront:
     async def handle(self, request):
         path = "/" + request.match_info["path"]
         if not path.startswith(FRONT_STACK):
-            self.clients.append((path, request.headers.get(FOR_UID)))
+            sent = request.rel_url.raw_path
+            if request.rel_url.raw_query_string:
+                sent += "?" + request.rel_url.raw_query_string
+            self.clients.append((sent, request.headers.get(FOR_UID)))
             if request.headers.get("Upgrade", "").lower() == "websocket":
                 ws = web.WebSocketResponse()
                 await ws.prepare(request)
@@ -69,13 +84,20 @@ class MinimalFront:
                 async for msg in ws:
                     await ws.send_str("echo:" + msg.data)
                 return ws
-            return web.json_response({"front": path, "query": request.query_string})
+            return web.json_response({"front": path, "query": dict(request.query)})
         sub = path[len(FRONT_STACK):]
         self.seen.append((request.method, sub, dict(request.headers)))
         if sub in ("", "/"):
+            if request.method == "DELETE" and self.on_stop is not None:
+                self.on_stop()
             return web.json_response({"here": True})
         if self.unreached:
             return web.json_response({"error": "the stack did not answer"}, status=502)
+        if request.method == "POST" and sub == "/prompt" and self.drop_prompts:
+            # Taken, and the process gone before it was passed on.
+            self.drop_prompts -= 1
+            request.transport.close()
+            return web.Response()
         if self.session is None:
             self.session = aiohttp.ClientSession()
         async with self.session.request(
@@ -117,8 +139,8 @@ async def rig(tmp_path):
     async def build(allow_uids=None, front=True, fronted=True):
         r = Rig()
         r.fake = fake
-        r.arbiter = StackArbiter(str(stack_server.make_url("")).rstrip("/"),
-                                 drain_timeout=0.2, startup_timeout=5.0, busy_wait=5.0)
+        r.arbiter = BothStacks(str(stack_server.make_url("")).rstrip("/"),
+                               drain_timeout=0.2, startup_timeout=5.0, busy_wait=5.0)
 
         async def no_reconcile(_specs):
             return None
@@ -131,24 +153,28 @@ async def rig(tmp_path):
         r.store = JobStore(tmp_path / "jobs.json")
         reg = Reg(r.stack, r.other, spec(LLM))
         r.sch = Scheduler(reg, r.arbiter, r.store)
+        # vramux on its port, for anybody, and on its socket file, for its
+        # own user: the test process, here.
         r.client = TestClient(TestServer(make_app(reg, r.arbiter, scheduler=r.sch)))
         await r.client.start_server()
-        opened.append(r.client)
+        await serve_privately(r.client.server, own_socket(r.client.port))
+        r.own = Private(own_socket(r.client.port))
+        opened.extend([r.own, r.client])
         r.front = MinimalFront()
         r.runner = None
         if front:
-            await r_listen(r)
+            await listen(r)
         await r.arbiter.acquire(spec(LLM))
         r.arbiter.release(LLM)
         return r
 
-    async def r_listen(r):
+    async def listen(r):
         r.runner = web.AppRunner(r.front.app(), access_log=None)
         await r.runner.setup()
-        await web.TCPSite(r.runner, "127.0.0.1", r.port).start()
-        opened.extend([r.runner, r.front])
+        await web.UnixSite(r.runner, str(front_socket(r.port))).start()
+        opened[:0] = [r.runner, r.front]
 
-    build.listen = r_listen
+    build.listen = listen
     yield build
     for thing in opened:
         await (thing.cleanup() if isinstance(thing, web.AppRunner) else thing.close())
@@ -156,8 +182,7 @@ async def rig(tmp_path):
 
 
 def named(uid) -> dict:
-    """Headers that name whom a request is for. The test process runs as
-    vramux's own user, which is the one caller vramux believes."""
+    """The header a front names its caller in."""
     return {FOR_UID: "unknown" if uid is None else str(uid)}
 
 
@@ -166,46 +191,54 @@ def flip_now(r, monkeypatch):
     r.sch.wake()
 
 
-async def render_over(r):
-    await until(lambda: r.sch.mode != RENDER and f"stop:{STACK}" in r.arbiter.events, timeout=5)
+async def render_over(r, tag=STACK):
+    await until(lambda: r.sch.mode != RENDER and f"stop:{tag}" in r.arbiter.events, timeout=5)
 
 
 # ---- what a front is told ------------------------------------------------------------
 
 
-async def test_the_listing_shows_vramuxs_own_user_every_front_and_its_jobs(rig):
+async def test_on_the_socket_file_the_listing_shows_every_front_and_the_jobs_still_kept(rig):
     r = await rig(allow_uids={TENANT})
     job = r.store.submit(STACK, [GRAPH])
-    r.store.submit(OTHER, [GRAPH])
-    body = await (await r.client.get("/gpu/fronts")).json()
-    assert body == {"jobs_loaded": True, "fronts": [{
-        "model": STACK, "port": r.port, "private": True,
-        "upstream": None, "since": None, "jobs": [job.id],
-    }]}, "an entry with no front is not a front; ids only, nothing a job holds"
+    elsewhere = r.store.submit(OTHER, [GRAPH])
+    body = await (await r.own.get("/gpu/fronts")).json()
+    assert body == {
+        "fronts": [{"model": STACK, "port": r.port, "private": True,
+                    "upstream": None, "since": None}],
+        # Ids only, nothing a job holds; every job's, whichever model it is
+        # on, since what a front kept beside one goes when vramux forgets it.
+        "jobs": [job.id, elsewhere.id], "jobs_loaded": True,
+    }, "an entry with no front is not a front"
 
 
-@pytest.mark.parametrize("uid", [1000, 0, None])
+@pytest.mark.parametrize("uid", [STRANGER, 0, None])
 async def test_the_listing_leaves_a_private_front_out_for_anybody_else(rig, uid):
     r = await rig(allow_uids={TENANT})
-    assert await (await r.client.get("/gpu/fronts", headers=named(uid))).json() == {"fronts": []}
-    listed = await (await r.client.get("/gpu/fronts", headers=named(TENANT))).json()
+    assert await (await r.own.get("/gpu/fronts", headers=named(uid))).json() == {"fronts": []}
+    listed = await (await r.own.get("/gpu/fronts", headers=named(TENANT))).json()
     assert [f["model"] for f in listed["fronts"]] == [STACK]
-    assert "jobs" not in listed["fronts"][0] and "jobs_loaded" not in listed
+    assert "jobs" not in listed and "jobs_loaded" not in listed, "a front asking for its client"
+    # On the port a caller is its socket's owner: this process, which the
+    # entry does not list. What it says of itself changes nothing.
+    for headers in ({}, named(TENANT)):
+        assert await (await r.client.get("/gpu/fronts", headers=headers)).json() == {"fronts": []}
 
 
 async def test_one_front_is_shown_to_its_callers_and_to_nobody_else(rig):
     r = await rig(allow_uids={TENANT})
-    seen = await r.client.get(f"/gpu/fronts/{STACK}", headers=named(TENANT))
+    seen = await r.own.get(f"/gpu/fronts/{STACK}", headers=named(TENANT))
     assert seen.status == 200
     assert await seen.json() == {"model": STACK, "port": r.port, "private": True,
                                  "upstream": None, "since": None}
-    ghost = await r.client.get("/gpu/fronts/ghost:1", headers=named(1000))
-    for uid in (1000, 0, None):
-        hidden = await r.client.get(f"/gpu/fronts/{STACK}", headers=named(uid))
+    ghost = await r.own.get("/gpu/fronts/ghost:1", headers=named(STRANGER))
+    for uid in (STRANGER, 0, None):
+        hidden = await r.own.get(f"/gpu/fronts/{STACK}", headers=named(uid))
         assert hidden.status == ghost.status == 404
         assert (await hidden.text()).replace(STACK, "ghost:1") == await ghost.text()
-    # Named by nobody, the caller is whoever owns the socket: this process.
-    assert (await r.client.get(f"/gpu/fronts/{STACK}")).status == 404
+    # Named by nobody on the socket file, the caller is vramux's own user,
+    # who is not on this entry's list either.
+    assert (await r.own.get(f"/gpu/fronts/{STACK}")).status == 404
     plain = await r.client.get(f"/gpu/fronts/{OTHER}")
     assert plain.status == 404 and await plain.json() == {"error": f"{OTHER} is not fronted"}
 
@@ -228,31 +261,34 @@ async def test_a_front_is_shown_where_its_stack_is_while_a_render_has_it_up(rig,
 # ---- who a front speaks for --------------------------------------------------------
 
 
-async def test_a_name_from_vramuxs_own_user_is_who_the_request_is_from(rig, caplog):
+async def test_a_name_on_the_socket_file_is_who_the_request_is_from(rig, caplog):
     r = await rig(allow_uids={TENANT})
     caplog.set_level(logging.INFO, logger="vramux.router")
-    refused = await r.client.post("/gpu/jobs", json={"model": STACK, "workflow": GRAPH},
-                                  headers=named(1000))
+    body = {"model": STACK, "workflow": GRAPH}
+    refused = await r.own.post("/gpu/jobs", json=body, headers=named(STRANGER))
     assert refused.status == 400
-    sent = await r.client.post("/gpu/jobs", json={"model": STACK, "workflow": GRAPH},
-                               headers=named(TENANT))
+    sent = await r.own.post("/gpu/jobs", json=body, headers=named(TENANT))
     assert sent.status == 202
     job = r.store.get((await sent.json())["id"])
-    assert job.uid == TENANT, "the job is the named user's, not the forwarder's"
+    assert job.uid == TENANT, "the job is the named user's, not the front's"
     assert f"{STACK}: job {job.id} (1 workflow(s)) from uid {TENANT}" in caplog.text
-    # A name that is not a uid names nobody, and nobody is refused.
-    for bad in ("unknown", "", "-1", "0x10", "1000 4242"):
-        resp = await r.client.get(f"/gpu/fronts/{STACK}", headers={FOR_UID: bad})
+    # What is not a uid names nobody, and nobody is refused: never answered
+    # as the user who sent it.
+    for bad in ("unknown", "", "-1", "0x10", f"{STRANGER} {TENANT}"):
+        resp = await r.own.get(f"/gpu/fronts/{STACK}", headers={FOR_UID: bad})
         assert resp.status == 404, bad
 
 
-async def test_nobody_is_named_on_a_box_with_no_front(rig):
-    r = await rig(allow_uids={TENANT}, fronted=False)
-    # The header is read only while some entry has a front: with none, a
-    # caller is the owner of its socket, as it always was.
+async def test_a_name_on_the_port_is_not_believed_whoever_sends_it(rig):
+    r = await rig(allow_uids={TENANT})
+    # This process is the user vramux runs as, and on the port even its
+    # word is not taken: only a process that can open the socket file is.
     resp = await r.client.post("/gpu/jobs", json={"model": STACK, "workflow": GRAPH},
                                headers=named(TENANT))
     assert resp.status == 400 and "not found" in (await resp.json())["error"]
+    assert (await r.client.get(f"/gpu/fronts/{STACK}", headers=named(TENANT))).status == 404
+    listed = await (await r.client.get(f"/gpu/jobs?model={STACK}", headers=named(TENANT))).json()
+    assert listed == {"jobs": []}
     assert r.store.all() == []
 
 
@@ -302,7 +338,13 @@ async def test_a_prompt_id_in_use_is_refused_and_queues_nothing(rig):
     ({"prompts": []}, "non-empty list"),
     ({"prompts": [GRAPH]}, "prompt 0 must be a submit body"),
     ({"prompts": [{"prompt": {}}]}, "prompt 0 must be a submit body"),
-    ({"prompts": [{"prompt": GRAPH, "prompt_id": 7}]}, "prompt_id must be a non-empty string"),
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": 7}]}, "prompt_id must be"),
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": ""}]}, "prompt_id must be"),
+    # The stack is asked for its history by this id: one that reads as a
+    # path, or as two, would wedge every render behind it.
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": "x/y"}]}, "prompt_id must be"),
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": "a?b"}]}, "prompt_id must be"),
+    ({"prompts": [{"prompt": GRAPH, "prompt_id": "a" * 129}]}, "prompt_id must be"),
     ({"prompts": [{"prompt": GRAPH}], "workflows": [GRAPH]}, "not both"),
 ])
 async def test_a_bad_submit_body_is_400(rig, body, needle):
@@ -312,23 +354,38 @@ async def test_a_bad_submit_body_is_400(rig, body, needle):
     assert r.store.all() == []
 
 
-async def test_a_models_queue_is_listed_with_the_graphs_still_to_run(rig):
+async def test_a_models_jobs_are_listed_no_more_of_them_than_asked_for(rig):
     r = await rig()
-    done = r.store.submit(STACK, [GRAPH])
+    done = r.store.submit(STACK, [GRAPH], fronts=[{"prompt_id": MINE_ID, "number": 1, "body": {}}])
     r.store.mark_done(done, done.workflows[0], [])
     queued = r.store.submit(STACK, [GRAPH, {"7": {}}])
     r.store.mark_running(queued, queued.workflows[0])
+    queued.workflows[0].prompt_id = "on-the-stack"
     r.store.submit(OTHER, [GRAPH])
 
-    everything = (await (await r.client.get("/gpu/jobs")).json())["jobs"]
-    assert len(everything) == 3 and all("prompt" not in w for j in everything
-                                        for w in j["workflows"])
-    mine = (await (await r.client.get(f"/gpu/jobs?model={STACK}&prompts=1")).json())["jobs"]
+    async def listed(query: str) -> list:
+        return (await (await r.client.get("/gpu/jobs" + query)).json())["jobs"]
+
+    everything = await listed("")
+    assert len(everything) == 3
+    assert all("prompt" not in w for j in everything for w in j["workflows"])
+    mine = await listed(f"?model={STACK}&prompts=1")
     assert [j["id"] for j in mine] == [done.id, queued.id]
     assert "prompt" not in mine[0]["workflows"][0], "a finished graph is not kept, or shown"
     assert [w["prompt"] for w in mine[1]["workflows"]] == [GRAPH, {"7": {}}]
     assert mine[0]["finished_wall"] == done.finished and mine[1]["created_wall"] == queued.created
-    assert (await (await r.client.get("/gpu/jobs?model=ghost:1")).json())["jobs"] == []
+    # What a queue is drawn from, a history entry, and what a front keeps
+    # copies beside: each without the rest.
+    assert [j["id"] for j in await listed(f"?model={STACK}&open=1")] == [queued.id]
+    assert [j["id"] for j in await listed(f"?model={STACK}&prompt_id={MINE_ID}")] == [done.id]
+    assert [j["id"] for j in await listed("?prompt_id=on-the-stack")] == [queued.id]
+    assert await listed(f"?model={STACK}&prompt_id=nobody-s") == []
+    # A workflow with no id of either kind is known by its place in its job.
+    assert [j["id"] for j in await listed(f"?prompt_id={queued.id}-1")] == [queued.id]
+    assert await listed(f"?prompt_id={queued.id}-0") == [], "that one has an id of its own"
+    assert await listed(f"?model={STACK}&ids=1") == [
+        {"id": done.id, "model": STACK}, {"id": queued.id, "model": STACK}]
+    assert await listed("?model=ghost:1") == []
 
 
 async def test_one_workflow_of_a_batch_is_cancelled_or_marked_withdrawn(rig):
@@ -345,7 +402,7 @@ async def test_one_workflow_of_a_batch_is_cancelled_or_marked_withdrawn(rig):
     body = await (await r.client.delete(f"/gpu/jobs/{job.id}?workflow=0&withdrawn=1")).json()
     assert job.workflows[0].withdrawn and body["workflows"][0]["withdrawn"] is True
     assert job.workflows[1].state == PENDING, "nobody named it"
-    for bad in ("3", "-1", "x"):
+    for bad in ("3", "-1", "x", "9" * 5000):
         assert (await r.client.delete(f"/gpu/jobs/{job.id}?workflow={bad}")).status == 404
     # No workflow named: the whole batch, as before.
     await r.client.delete(f"/gpu/jobs/{job.id}")
@@ -357,25 +414,43 @@ async def test_one_workflow_of_a_batch_is_cancelled_or_marked_withdrawn(rig):
 
 async def test_the_model_route_of_a_fronted_entry_is_handed_to_its_front(rig):
     r = await rig(allow_uids={TENANT, ME})
-    resp = await r.client.get(f"/m/{STACK}/history/abc?max_items=2", headers=named(TENANT))
+    resp = await r.own.get(f"/m/{STACK}/history/abc?max_items=2", headers=named(TENANT))
     assert resp.status == 200
-    assert await resp.json() == {"front": "/history/abc", "query": "max_items=2"}
+    assert await resp.json() == {"front": "/history/abc", "query": {"max_items": "2"}}
     posted = await r.client.post(f"/m/{STACK}/prompt", json={"prompt": GRAPH})
     assert posted.status == 200
-    # The front is told who asked: the user named to vramux, or the caller
-    # itself. A name the caller sends never passes through as its own.
-    assert r.front.clients == [("/history/abc", str(TENANT)), ("/prompt", str(ME))]
+    # A name the caller sends on the port never passes through as its own.
+    await r.client.get(f"/m/{STACK}/queue", headers=named(0))
+    # The front is told who asked: the user a front named to vramux, or the
+    # owner of the socket the request came from.
+    assert r.front.clients == [("/history/abc?max_items=2", str(TENANT)),
+                               ("/prompt", str(ME)), ("/queue", str(ME))]
 
-    ws = await r.client.ws_connect(f"/m/{STACK}/ws", headers=named(TENANT))
+    # The path and query reach the front as they were sent, not as they
+    # decode: a `#` in a file name is still part of the name.
+    r.front.clients.clear()
+    view = await r.client.get(f"/m/{STACK}/view?filename=a%23b%26c.png&type=output")
+    assert (await view.json())["query"] == {"filename": "a#b&c.png", "type": "output"}
+    assert r.front.clients == [("/view?filename=a%23b%26c.png&type=output", str(ME))]
+
+    ws = await r.own.ws_connect(f"/m/{STACK}/ws", headers=named(TENANT))
     assert (await ws.receive(timeout=2)).data == "from the front"
     await ws.send_str("ping")
     assert (await ws.receive(timeout=2)).data == "echo:ping"
     await ws.close()
     assert r.front.clients[-1] == ("/ws", str(TENANT))
 
-    assert (await r.client.get(f"/m/{STACK}/queue", headers=named(STRANGER))).status == 404
-    assert len(r.front.clients) == 3, "a caller the entry does not answer never reaches it"
+    reached = len(r.front.clients)
+    assert (await r.own.get(f"/m/{STACK}/queue", headers=named(STRANGER))).status == 404
+    assert len(r.front.clients) == reached, "a caller the entry does not answer never reaches it"
     assert r.arbiter.events == [f"start:{LLM}"], "nothing loads"
+
+
+async def test_a_socket_asked_for_that_is_no_handshake_opens_nothing(rig):
+    r = await rig()
+    resp = await r.client.get(f"/m/{STACK}/ws", headers={"Upgrade": "websocket"})
+    assert resp.status == 400
+    assert r.front.clients == [], "nothing was opened to the front for it"
 
 
 async def test_a_front_that_is_away_is_a_502_not_a_load(rig):
@@ -386,11 +461,48 @@ async def test_a_front_that_is_away_is_a_502_not_a_load(rig):
     assert r.arbiter.events == [f"start:{LLM}"]
 
 
+async def test_whoever_listens_on_the_entrys_port_is_handed_nothing(rig, monkeypatch):
+    # The front is down, and its port is free for any local user to bind.
+    # vramux does not go to that port at all: what it has for a front goes
+    # to the front's socket file, which only its own user can create.
+    # Somebody answering on the port, saying everything a front would, gets
+    # no prompt, no caller's request, and not so much as a connection.
+    r = await rig(allow_uids={TENANT}, front=False)
+    connections = []
+
+    async def squat(reader, writer):
+        connections.append(await reader.read(65536))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: 14\r\n\r\n{\"here\": true}")
+        await writer.drain()
+        writer.close()
+
+    squatter = await asyncio.start_server(squat, "127.0.0.1", r.port)
+    try:
+        sent = await r.own.post("/gpu/jobs", headers=named(TENANT), json={
+            "model": STACK, "prompts": [{"prompt": GRAPH, "extra_data": {"secret": "the tenant's"}}]})
+        assert sent.status == 202
+        job = r.store.get((await sent.json())["id"])
+        flip_now(r, monkeypatch)
+        handed = await r.own.post(f"/m/{STACK}/prompt", headers=named(TENANT),
+                                  json={"prompt": GRAPH})
+        assert handed.status == 502
+        await asyncio.sleep(0.4)
+        assert connections == []
+        assert job.state == PENDING and r.arbiter.events == [f"start:{LLM}"]
+    finally:
+        squatter.close()
+        await squatter.wait_closed()
+
+
 # ---- the scheduler and the front -----------------------------------------------------
 
 
 async def test_the_scheduler_reaches_a_fronted_stack_through_its_front(rig, monkeypatch):
     r = await rig()
+    at_stop = []
+    r.front.on_stop = lambda: at_stop.append(
+        (STACK in {x.tag for x in r.arbiter.residents}, f"stop:{STACK}" in r.arbiter.events))
     job = r.store.submit(STACK, [GRAPH])
     flip_now(r, monkeypatch)
     await render_over(r)
@@ -398,7 +510,8 @@ async def test_the_scheduler_reaches_a_fronted_stack_through_its_front(rig, monk
     methods = [(m, sub) for m, sub, _h in r.front.seen]
     assert methods[0] == ("GET", ""), "asked whether it is there before the card moved"
     assert ("POST", "/prompt") in methods
-    assert methods[-1] == ("DELETE", ""), "told before its stack was stopped"
+    assert methods[-1] == ("DELETE", "")
+    assert at_stop == [(True, False)], "told while its stack was still up, before the stop"
     stack = r.arbiter.upstream_for(STACK)
     for method, sub, headers in r.front.seen[1:]:
         assert headers[UPSTREAM_HEADER] == stack, (method, sub)
@@ -426,6 +539,40 @@ async def test_the_card_does_not_move_for_a_stack_whose_front_is_away(rig, monke
     assert job.state == DONE
 
 
+async def test_another_models_jobs_do_not_wait_for_a_front_that_is_not_theirs(rig, monkeypatch):
+    r = await rig(front=False)
+    stuck = r.store.submit(STACK, [GRAPH])          # the older job: its front is away
+    theirs = r.store.submit(OTHER, [{"9": {}}])     # a model with no front at all
+    flip_now(r, monkeypatch)
+    await until(lambda: theirs.state == DONE, timeout=5)
+    assert r.fake.prompts == [{"9": {}}]
+    assert stuck.state == PENDING and f"start:{STACK}" not in r.arbiter.events
+    # And the one that waited runs when its front is there.
+    await rig.listen(r)
+    await until(lambda: stuck.state == DONE, timeout=5)
+
+
+async def test_no_window_is_held_open_on_a_stack_whose_front_is_away(rig, monkeypatch, caplog):
+    r = await rig(front=False)
+    caplog.set_level(logging.WARNING, logger="vramux.scheduler")
+    # Asked for while the front is away: refused, and said why.
+    resp = await r.client.post("/gpu/jobs/window", json={"model": STACK, "minutes": 5})
+    assert resp.status == 503 and resp.headers["Retry-After"]
+    assert "is not answering" in (await resp.json())["error"] and r.sch.window is None
+    # Opened while it was there, and the front gone before the card moved:
+    # closed, not left to hold every other render back and to take the card
+    # whenever a front appears.
+    r.sch.open_window(r.stack, None, 5.0)
+    theirs = r.store.submit(OTHER, [{"9": {}}])
+    monkeypatch.setattr(sched_mod, "QUIET_GRACE", 0.0)
+    await until(lambda: r.sch.window is None)
+    assert "render window on stack:1 closed: its front is not answering" in caplog.text
+    await until(lambda: theirs.state == DONE, timeout=5)
+    await rig.listen(r)
+    await asyncio.sleep(0.3)
+    assert f"start:{STACK}" not in r.arbiter.events, "no window, no work: the card stays"
+
+
 async def test_a_front_that_cannot_reach_the_stack_is_a_lost_stack_not_a_failed_prompt(
         rig, monkeypatch, caplog):
     r = await rig()
@@ -442,6 +589,25 @@ async def test_a_front_that_cannot_reach_the_stack_is_a_lost_stack_not_a_failed_
     r.front.unreached = False
     await until(lambda: job.state == DONE, timeout=5)
     assert r.fake.prompts == [GRAPH]
+
+
+async def test_a_stack_lost_every_time_it_comes_up_is_tried_less_and_less_often(rig, monkeypatch):
+    # Each of these flips succeeds: the stack starts. Counted per flip, the
+    # wait never grew, and the language models lost the card every half
+    # minute for as long as the stack stayed unreachable.
+    monkeypatch.setattr(sched_mod, "_FLIP_RETRY", 0.05)
+    r = await rig()
+    r.front.unreached = True
+    r.store.submit(STACK, [GRAPH])
+    flip_now(r, monkeypatch)
+    await until(lambda: r.sch._lost >= 3 and r.sch.mode != RENDER, timeout=5)
+    lost = r.sch._lost
+    wait = r.sch._not_before - time.monotonic()
+    assert wait > sched_mod.retry_after(lost) * 0.5 > sched_mod.retry_after(1)
+    # One render that keeps its stack, and the count starts again.
+    r.front.unreached = False
+    await until(lambda: r.store.all()[0].state == DONE, timeout=5)
+    assert r.sch._lost == 0
 
 
 async def test_a_front_that_restarts_mid_render_does_not_cost_the_render(rig, monkeypatch, caplog):
@@ -465,6 +631,23 @@ async def test_a_front_that_restarts_mid_render_does_not_cost_the_render(rig, mo
     await render_over(r)
     assert job.state == DONE and job.workflows[0].attempts == 1
     assert r.fake.prompts == [GRAPH], "rendered once"
+    assert "lost the stack" not in caplog.text
+    assert r.arbiter.events.count(f"start:{STACK}") == 1
+
+
+async def test_a_prompt_a_restarting_front_never_passed_on_is_sent_again(rig, monkeypatch, caplog):
+    # The front took the prompt and was gone before the stack had it. The
+    # stack has no trace of it, so it never got there: it is sent once more,
+    # in the same render, and that is still one submission.
+    r = await rig()
+    caplog.set_level(logging.INFO, logger="vramux.scheduler")
+    r.front.drop_prompts = 1
+    job = r.store.submit(STACK, [GRAPH])
+    flip_now(r, monkeypatch)
+    await render_over(r)
+    assert job.state == DONE and job.workflows[0].attempts == 1
+    assert r.fake.prompts == [GRAPH], "the stack saw it once"
+    assert [m for m, sub, _h in r.front.seen if sub == "/prompt"] == ["POST", "POST"]
     assert "lost the stack" not in caplog.text
     assert r.arbiter.events.count(f"start:{STACK}") == 1
 

@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 PACKAGE = Path(__file__).resolve().parent.parent / "workflow_front"
 
 
@@ -48,11 +50,13 @@ def test_only_one_module_talks_to_vramux():
         assert "/gpu/" not in text.split('"""', 2)[2], path.name
 
 
-def test_the_fronts_reader_of_the_socket_table_is_vramuxs_own_kept_in_step():
-    # The front shares no code with vramux, so the reader both use to tell
-    # callers apart is a copy. This holds the copy to the original: the same
-    # code, docstrings aside.
-    vramux_peers = PACKAGE.parent.parent.parent / "vramux" / "peers.py"
+@pytest.mark.parametrize("module", ["peers.py", "private.py"])
+def test_what_both_programs_must_agree_on_is_a_copy_kept_in_step(module):
+    # The front shares no code with vramux, so the two modules both need —
+    # the reader that tells callers apart, and the names of the socket files
+    # they reach each other on — are copies. This holds each copy to the
+    # original: the same code, docstrings aside.
+    vramux_peers = PACKAGE.parent.parent.parent / "vramux" / module
 
     def code(path: Path) -> dict:
         out = {}
@@ -71,6 +75,6 @@ def test_the_fronts_reader_of_the_socket_table_is_vramuxs_own_kept_in_step():
                     out[names[0]] = ast.dump(node)
         return out
 
-    ours, theirs = code(PACKAGE / "peers.py"), code(vramux_peers)
+    ours, theirs = code(PACKAGE / module), code(vramux_peers)
     assert set(ours) == set(theirs)
     assert [name for name in ours if ours[name] != theirs[name]] == []

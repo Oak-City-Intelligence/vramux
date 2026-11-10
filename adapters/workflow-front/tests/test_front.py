@@ -1,11 +1,15 @@
 """The front: a workflow server's API on a front port, answered while the
 stack is stopped and forwarded while vramux's scheduler has it running.
 
-Two programs, as in life: a real vramux app on one socket, and the front on
-the entry's `front_port`, which knows vramux only by its address. The
-arbiter is the fake one vramux's scheduler tests use, so its event log is
-the record of every start and stop; the workflow server is a real aiohttp
-app.
+Two programs, as in life: a real vramux app on its port and its socket
+file, and the front on the entry's `front_port` and on a socket file of its
+own, knowing vramux by that file alone. The arbiter is the fake one vramux's
+scheduler tests use, so its event log is the record of every start and stop;
+the workflow server is a real aiohttp app.
+
+Who a client is comes from the kernel's socket table in both programs. The
+tests read the real table and rewrite its uid column to whoever they say is
+calling, as vramux's own identity tests do.
 """
 
 from __future__ import annotations
@@ -23,21 +27,24 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from vramux import jobs as jobs_mod, residency, scheduler as sched_mod
-from vramux.jobs import CANCELLED, DONE, PENDING, JobStore
+from vramux.jobs import CANCELLED, DONE, PENDING, RUNNING, JobStore
+from vramux.peers import PeerUids as VramuxPeers
 from vramux.router import ROUTER, make_app
 from vramux.scheduler import RENDER, Scheduler
 
-from workflow_front import front as front_mod, standin as standin_mod
-from workflow_front.core import SELF, Core
+from workflow_front import front as front_mod, serve as serve_mod, standin as standin_mod
+from workflow_front.core import Away, Core
 from workflow_front.front import FRONT_STACK, Front
-from workflow_front.peers import FOR_UID, PeerUids, name_uid
+from workflow_front.peers import FOR_UID, PeerUids
+from workflow_front.private import front_socket, own_socket
 from workflow_front.serve import Fronts
 from workflow_front.standin import StandIn
 
 # vramux's own test helpers (its tests directory is on the path): the guard
-# that keeps a test away from this machine's configuration and containers,
-# and the fakes its scheduler tests drive.
-from conftest import no_live_config  # noqa: F401
+# that keeps a test away from this machine's configuration, containers and
+# socket files, and the fakes its scheduler and identity tests drive.
+from conftest import Private, no_live_config, serve_privately  # noqa: F401
+from test_identity import Caller
 from test_workflow import DEFS, basic, node
 from test_residency import spec
 from test_scheduler import STACK, FakeStack, Reg, StackArbiter, stack_spec, until
@@ -106,7 +113,9 @@ class FrontStack(FakeStack):
             return web.Response(status=200, text="queued, probably")
         pid = (None if getattr(self, "ignore_ids", False) else body.get("prompt_id")) or f"p{n}"
         self.order.append(("prompt", pid))
-        self.extra[pid] = dict(body.get("extra_data") or {})
+        # A server that keeps nothing of what came beside the prompt.
+        self.extra[pid] = {} if getattr(self, "forget_extra", False) \
+            else dict(body.get("extra_data") or {})
         self.queue.append([n, pid])
         asyncio.get_running_loop().create_task(self._render(n, pid))
         return web.json_response({"prompt_id": pid, "number": n, "node_errors": {}})
@@ -174,41 +183,24 @@ class Rig:
     pass
 
 
-class Who:
-    """Whom the test's requests are made for.
+class Port:
+    """A client of a port on loopback: anybody."""
 
-    The test process is the user vramux and the front run as, so both take
-    its word for whom it forwards: a uid, or None for a caller nobody could
-    find. Left at `SELF` it names nobody and is answered as itself, its
-    socket looked up in the kernel's table like any client's."""
-
-    uid = SELF
-
-
-class Client:
-    """A client of one address that says, on every request, who it is for."""
-
-    def __init__(self, base: str, who: Who) -> None:
+    def __init__(self, base: str) -> None:
         self.base = base
-        self.who = who
         self.session = aiohttp.ClientSession()
 
-    def _kw(self, kw):
-        if self.who.uid is not SELF:
-            kw["headers"] = {**(kw.get("headers") or {}), FOR_UID: name_uid(self.who.uid)}
-        return kw
-
     async def get(self, path, **kw):
-        return await self.session.get(self.base + path, **self._kw(kw))
+        return await self.session.get(self.base + path, **kw)
 
     async def post(self, path, **kw):
-        return await self.session.post(self.base + path, **self._kw(kw))
+        return await self.session.post(self.base + path, **kw)
 
-    async def delete(self, path, **kw):
-        return await self.session.delete(self.base + path, **self._kw(kw))
+    async def request(self, method, path, **kw):
+        return await self.session.request(method, self.base + path, **kw)
 
     async def ws_connect(self, path, **kw):
-        return await self.session.ws_connect(self.base + path, **self._kw(kw))
+        return await self.session.ws_connect(self.base + path, **kw)
 
     async def close(self):
         await self.session.close()
@@ -242,18 +234,23 @@ async def rig(tmp_path, monkeypatch):
         r.stack = stack_spec(front_port=r.port, **extra)
         r.store = JobStore(tmp_path / "jobs.json")
         r.sch = Scheduler(Reg(r.stack, spec(LLM)), r.arbiter, r.store)
-        # vramux: its own app on its own socket, callers read off the kernel.
-        app = make_app(Reg(r.stack, spec(LLM)), r.arbiter, scheduler=r.sch)
-        server = TestClient(TestServer(app))
-        await server.start_server()
+        # Who the kernel says is on the other end of a port, in both programs.
+        r.caller = Caller()
+        # vramux: its own app, on its port and on its socket file.
+        app = make_app(Reg(r.stack, spec(LLM)), r.arbiter, scheduler=r.sch,
+                       identity=VramuxPeers(r.caller.read))
+        r.main = TestClient(TestServer(app))
+        await r.main.start_server()
         r.router = app[ROUTER]
-        r.caller = Who()
-        r.main = Client(str(server.make_url("")).rstrip("/"), r.caller)
-        # The front: another program, told nothing but where vramux is.
+        r.socket = own_socket(r.main.port)
+        await serve_privately(r.main.server, r.socket)
+        # The front: another program, told nothing but which file vramux is on.
         r.standin = StandIn(tmp_path / "standin")
-        r.fronts = Fronts(Core(r.main.base), r.standin)
-        r.front = Client(f"http://127.0.0.1:{r.port}", r.caller)
-        opened.extend([r.front, r.main, r.fronts, server])
+        r.fronts = Fronts(Core(r.socket), r.standin, identity=PeerUids(r.caller.read))
+        r.front = Port(f"http://127.0.0.1:{r.port}")
+        # The front's own socket file: vramux's way in, and nobody else's.
+        r.behind = Private(front_socket(r.port))
+        opened.extend([r.behind, r.front, r.fronts, r.main])
         r.opened = opened
         if front:
             await r.fronts.sync()
@@ -932,7 +929,7 @@ async def test_every_prompt_and_conversion_logs_who_sent_it_and_the_job_keeps_th
     r = await rig()
     caplog.set_level(logging.INFO, logger="workflow_front.front")
     me = os.getuid()
-    # Nobody named: the front reads the caller off the kernel's socket table.
+    r.caller.uid = me
     sent = await (await r.front.post("/api/prompt", json={"prompt": GRAPH})).json()
     job = r.store.all()[0]
     assert job.uid == me
@@ -962,10 +959,23 @@ async def test_every_prompt_and_conversion_logs_who_sent_it_and_the_job_keeps_th
 # ---- two programs ------------------------------------------------------------------------
 
 
-async def test_while_vramux_is_away_the_front_says_so_and_carries_on_when_it_is_back(rig, caplog):
+async def _vramux_away(r, tmp_path):
+    """Point the front at a socket file nobody answers on. Returns the undo."""
+    there = r.fronts.core.path
+    await r.fronts.core.close()
+    r.fronts.core.path = str(tmp_path / "nobody.sock")
+
+    async def back():
+        await r.fronts.core.close()
+        r.fronts.core.path = there
+
+    return back
+
+
+async def test_while_vramux_is_away_the_front_says_so_and_carries_on_when_it_is_back(
+        rig, caplog, tmp_path):
     r = await rig()
-    there = r.fronts.core.base
-    r.fronts.core.base = f"http://127.0.0.1:{_free_port()}"
+    back = await _vramux_away(r, tmp_path)
     caplog.set_level(logging.WARNING, logger="workflow_front.front")
     for route in ("/system_stats", "/queue", "/history", "/object_info"):
         resp = await r.front.get(route)
@@ -975,9 +985,54 @@ async def test_while_vramux_is_away_the_front_says_so_and_carries_on_when_it_is_
     # answered is its to say, and it cannot.
     assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 503
     assert "vramux is not answering" in caplog.text
-    r.fronts.core.base = there
+    await back()
     assert (await r.front.get("/system_stats")).status == 200
     assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 200
+
+
+async def test_a_prompt_vramux_does_not_take_is_not_answered_as_queued(rig, monkeypatch):
+    r = await rig()
+    core = r.fronts.core
+    real = core.submit
+    answers = [(503, {"error": "render jobs are not enabled"}),
+               (400, {"error": f"model '{STACK}' not found"})]
+
+    async def submit(tag, who, bodies):
+        return answers.pop(0) if answers else await real(tag, who, bodies)
+
+    monkeypatch.setattr(core, "submit", submit)
+    # Something only vramux can explain: said as it not answering, to retry.
+    resp = await r.front.post("/prompt", json={"prompt": GRAPH})
+    assert resp.status == 503 and resp.headers["Retry-After"]
+    # Refused to this caller between being looked at and being queued: the
+    # answer a name that does not exist gets.
+    resp = await r.front.post("/prompt", json={"prompt": GRAPH})
+    assert resp.status == 404 and await resp.json() == {"error": f"model '{STACK}' not found"}
+    assert r.store.all() == []
+    assert (await r.front.post("/prompt", json={"prompt": GRAPH})).status == 200
+
+
+async def test_a_socket_stays_as_it_is_while_vramux_is_away(rig, monkeypatch, tmp_path):
+    r = await rig()
+    r.fake.gate = asyncio.Event()
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await until(lambda: r.sch.serving(STACK) is not None and r.fake.bodies)
+    ws = await r.front.ws_connect("/ws?clientId=agent-1")
+    assert await ws.receive_json(timeout=2) == {"type": "hello", "sid": "agent-1"}
+    # vramux stops answering for a moment. That says nothing about the
+    # stack: the bridge to it is not torn down and opened again.
+    back = await _vramux_away(r, tmp_path)
+    await asyncio.sleep(0.2)
+    await ws.send_str("still here")
+    assert (await ws.receive(timeout=2)).data == "echo:still here"
+    await back()
+    await asyncio.sleep(0.1)
+    await ws.send_str("and now")
+    assert (await ws.receive(timeout=2)).data == "echo:and now", "one bridge, one greeting"
+    r.fake.gate.set()
+    await stopped_after_render(r)
+    await ws.close()
 
 
 async def test_the_stack_is_not_stopped_under_a_copy_that_takes_long(rig, monkeypatch):
@@ -1037,9 +1092,21 @@ def test_a_copy_filed_after_the_listing_was_asked_for_is_left_alone(tmp_path):
     standin = StandIn(tmp_path)
     new = tmp_path / "stack_1" / "outputs" / "a-job-vramux-had-not-made-yet"
     new.mkdir(parents=True)
-    assert standin.sweep(STACK, [], asked=new.stat().st_mtime - 1) == 0 and new.is_dir()
-    assert standin.sweep(STACK, ["a-job-vramux-had-not-made-yet"], asked=new.stat().st_mtime + 1) == 0
-    assert standin.sweep(STACK, [], asked=new.stat().st_mtime + 1) == 1 and not new.exists()
+    assert standin.sweep([], asked=new.stat().st_mtime - 1) == 0 and new.is_dir()
+    assert standin.sweep(["a-job-vramux-had-not-made-yet"], asked=new.stat().st_mtime + 1) == 0
+    assert standin.sweep([], asked=new.stat().st_mtime + 1) == 1 and not new.exists()
+
+
+def test_copies_go_with_their_job_whichever_entry_it_ran_on(tmp_path):
+    # An entry that no longer has a front still has copies on disk, and
+    # vramux may still keep its jobs: they go when the jobs do, like any.
+    standin = StandIn(tmp_path)
+    kept = tmp_path / "once_fronted_1" / "outputs" / "kept"
+    gone = tmp_path / "once_fronted_1" / "outputs" / "forgotten"
+    kept.mkdir(parents=True)
+    gone.mkdir()
+    assert standin.sweep(["kept"], asked=gone.stat().st_mtime + 1) == 1
+    assert kept.is_dir() and not gone.exists()
 
 
 async def test_the_model_route_on_vramux_gives_the_fronts_answers_socket_included(rig):
@@ -1056,50 +1123,77 @@ async def test_the_model_route_on_vramux_gives_the_fronts_answers_socket_include
     assert r.arbiter.events == [f"start:{LLM}"]
 
 
-# ---- the scheduler's side of the port ------------------------------------------------------
+# ---- the front's socket file ---------------------------------------------------------------
 
 
-async def test_the_schedulers_side_answers_the_fronts_own_user_and_nobody_else(rig):
+async def test_the_schedulers_side_is_on_the_socket_file_and_not_on_the_port(rig):
     r = await rig()
-    side = await r.front.get(FRONT_STACK)
+    side = await r.behind.get(FRONT_STACK)
     assert side.status == 200 and (await side.json())["model"] == STACK
-    # Somebody the front names (vramux handing on `/m/`): an ordinary
-    # client of the port, whose path this is not.
-    r.caller.uid = 4242
-    for client, path in ((r.front, FRONT_STACK), (r.main, f"/m/{STACK}{FRONT_STACK}")):
-        resp = await client.get(path)
-        assert resp.status == 503 and "model" not in await resp.json(), path
-    # And a front whose caller is another user altogether.
-    r.caller.uid = SELF
-    other = Front(STACK, r.fronts.core, r.standin, PeerUids(operator=os.getuid() + 1))
-    async with TestClient(TestServer(other.app())) as client:
-        for method in ("GET", "DELETE"):
-            resp = await client.request(method, FRONT_STACK)
-            assert resp.status == 503 and "model" not in await resp.json(), method
-        prompt = await client.post(f"{FRONT_STACK}/prompt", json={"prompt": GRAPH},
-                                   headers={front_mod.UPSTREAM_HEADER: "http://127.0.0.1:1"})
-        assert prompt.status == 503
+    # On the port the same path is one the workflow server does not have,
+    # whoever asks and whatever they send with it: this process runs as the
+    # front's own user, and is no more believed there than anybody.
+    r.caller.uid = os.getuid()
+    headers = {front_mod.UPSTREAM_HEADER: "http://127.0.0.1:1", front_mod.SINCE_HEADER: "1.0"}
+    for method in ("GET", "DELETE"):
+        resp = await r.front.request(method, FRONT_STACK, headers=headers)
+        assert resp.status == 503 and "model" not in await resp.json(), method
+    prompt = await r.front.post(f"{FRONT_STACK}/prompt", json={"prompt": GRAPH}, headers=headers)
+    assert prompt.status == 503
+    # Nor through vramux's own port, which hands `/m/` on to the socket file
+    # with its caller named: named, it is a client's request.
+    assert (await r.main.get(f"/m/{STACK}{FRONT_STACK}")).status == 503
     assert r.fake.prompts == [] and r.store.all() == []
 
 
-async def test_a_name_from_anybody_but_the_fronts_own_user_is_not_believed(rig):
+async def test_a_scheduler_request_that_names_no_stack_is_not_the_stacks_answer(rig):
+    r = await rig()
+    for headers in ({}, {front_mod.UPSTREAM_HEADER: "http://127.0.0.1:1"},
+                    {front_mod.SINCE_HEADER: "1.0"}):
+        resp = await r.behind.post(f"{FRONT_STACK}/prompt", json={"prompt": GRAPH},
+                                   headers=headers)
+        # A gateway's status: vramux reads it as a stack it did not reach,
+        # never as the stack refusing the prompt.
+        assert resp.status == 502, headers
+
+
+async def test_a_name_is_believed_on_the_socket_file_and_nowhere_else(rig):
     r = await rig(allow_uids={4242})
-
-    def strangers_table(path: str) -> str:
-        # The kernel's table, with every socket owned by uid 5555.
-        lines = open(path).read().splitlines()
-        return "\n".join([lines[0]] + [
-            " ".join(c[:7] + ["5555"] + c[8:]) for c in (ln.split() for ln in lines[1:])
-            if len(c) > 7]) + "\n"
-
-    front = Front(STACK, r.fronts.core, r.standin, PeerUids(reader=strangers_table))
-    async with TestClient(TestServer(front.app())) as client:
-        resp = await client.get("/queue", headers={FOR_UID: "4242"})
-        assert resp.status == 404
-        assert await resp.json() == {"error": f"model '{STACK}' not found"}
-    # From the front's own user, the same name is who the request is from.
+    stranger = 5555
+    r.caller.uid = stranger
+    # On the port the caller is the owner of its socket, whatever it sends.
+    resp = await r.front.get("/queue", headers={FOR_UID: "4242"})
+    assert resp.status == 404
+    assert await resp.json() == {"error": f"model '{STACK}' not found"}
+    # On the socket file it is vramux handing a request on, with the name
+    # of whoever asked it.
+    assert (await r.behind.get("/queue", headers={FOR_UID: "4242"})).status == 200
+    assert (await r.behind.get("/queue", headers={FOR_UID: str(stranger)})).status == 404
+    assert (await r.behind.get("/queue", headers={FOR_UID: "unknown"})).status == 404
+    # And a user the entry lists is answered on the port as themselves.
     r.caller.uid = 4242
     assert (await r.front.get("/queue")).status == 200
+
+
+async def test_a_stack_the_front_cannot_reach_is_a_lost_stack_to_vramux(rig, monkeypatch, caplog):
+    r = await rig()
+    caplog.set_level(logging.INFO, logger="vramux.scheduler")
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    reachable = r.arbiter._stack_url
+    r.arbiter._stack_url = f"http://127.0.0.1:{_free_port()}"     # nothing answers there
+    flip_now(r, monkeypatch)
+    await until(lambda: "lost the stack" in caplog.text, timeout=5)
+    [job] = r.store.all()
+    assert job.state != "failed" and job.workflows[0].error is None
+    assert r.fake.prompts == []
+    # Meanwhile a client is answered, not shown an error: its prompt is
+    # still vramux's to run, and listed as such.
+    queue = await (await r.front.get("/queue")).json()
+    assert [row[1] for row in queue["queue_running"]] == [pid]
+    r.arbiter._stack_url = reachable
+    await until(lambda: job.state == DONE, timeout=5)
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["status"]["status_str"] == "success"
 
 
 async def test_the_front_restarted_mid_render_loses_neither_the_render_nor_its_outputs(
@@ -1114,7 +1208,7 @@ async def test_the_front_restarted_mid_render_loses_neither_the_render_nor_its_o
     # render is gone, what it kept is on disk, and vramux tells it the rest.
     await r.fronts.close()
     r.standin = StandIn(tmp_path / "standin")
-    r.fronts = Fronts(Core(r.main.base), r.standin)
+    r.fronts = Fronts(Core(r.socket), r.standin, identity=PeerUids(r.caller.read))
     r.opened.insert(0, r.fronts)
     await r.fronts.sync()
     r.fake.gate.set()
@@ -1126,3 +1220,126 @@ async def test_the_front_restarted_mid_render_loses_neither_the_render_nor_its_o
     entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
     assert entry["status"]["status_str"] == "success"
     assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 200
+
+
+async def test_the_front_replaced_while_it_copies_copies_again_and_the_render_stands(
+        rig, monkeypatch, tmp_path):
+    monkeypatch.setattr(sched_mod, "_FRONT_POLL", 0.02)
+    r = await rig()
+    r.fake.view_gate = asyncio.Event()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await until(lambda: getattr(r.fake, "view_hits", 0) == 1)      # the copy is being made
+    await r.fronts.close()                                           # and the process goes
+    assert list((tmp_path / "standin").rglob("*.part")) == [], "nothing half-written is left"
+    r.standin = StandIn(tmp_path / "standin")
+    r.fronts = Fronts(Core(r.socket), r.standin, identity=PeerUids(r.caller.read))
+    r.opened.insert(0, r.fronts)
+    await r.fronts.sync()
+    r.fake.view_gate.set()
+    await stopped_after_render(r)
+    [job] = r.store.all()
+    assert job.state == DONE and job.workflows[0].attempts == 1
+    assert len(r.fake.bodies) == 1 and r.fake.view_hits == 2, "rendered once, copied again"
+    resp = await r.front.get(f"/view?filename={pid}.png&type=output")
+    assert resp.status == 200 and await resp.read() == f"png:{pid}.png".encode()
+
+
+async def test_outputs_are_kept_from_a_stack_that_does_not_say_which_job_a_prompt_was(
+        rig, monkeypatch):
+    # Which job a prompt ran as is read off the prompt as it goes in. The
+    # stack's own record of it is only the fallback, for a prompt that went
+    # in before this process started.
+    r = await rig()
+    r.fake.forget_extra = True
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["outputs"]["9"]["images"][0]["filename"] == f"{pid}.png"
+    assert entry["status"]["messages"] == [], "nothing reported missing"
+    assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 200
+
+
+async def test_a_pass_that_breaks_is_not_the_last(rig, monkeypatch, caplog):
+    monkeypatch.setattr(serve_mod, "SYNC_S", 0.01)
+    r = await rig()
+    passes = []
+    real = r.fronts.sync
+
+    async def sync():
+        passes.append(1)
+        if len(passes) == 1:
+            raise PermissionError(13, "cannot list the copies kept")
+        await real()
+
+    monkeypatch.setattr(r.fronts, "sync", sync)
+    caplog.set_level(logging.ERROR, logger="workflow_front.serve")
+    running = asyncio.create_task(r.fronts.run())
+    try:
+        await until(lambda: len(passes) >= 3)
+        assert not running.done(), "still keeping in step"
+        assert caplog.text.count("keeping in step with vramux failed") == 1
+        assert (await r.front.get("/system_stats")).status == 200
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_a_prompt_handed_to_the_stack_under_a_delete_is_still_withdrawn(tmp_path):
+    # A client deletes a prompt. It was pending when the front listed the
+    # queue, and vramux hands it to the stack before the cancel lands: the
+    # cancel does nothing to a prompt that has started. The stack is then
+    # asked to drop it, and does — so it has to be marked withdrawn, or
+    # vramux would find it gone and submit it again.
+    calls = []
+
+    class Vramux:
+        async def front(self, tag, who):
+            view = {"model": tag, "port": 1, "private": False,
+                    "upstream": "http://127.0.0.1:1", "since": 1.0}
+            return view, 200, view
+
+        async def jobs(self, tag, who, **narrow):
+            return [{"id": "job-1", "model": tag, "workflows": [
+                {"index": 0, "state": PENDING, "prompt_id": None,
+                 "front": {"prompt_id": MINE_ID, "number": 1, "body": {}}}]}]
+
+        async def cancel(self, job_id, index, who, withdrawn=False):
+            calls.append((job_id, index, withdrawn))
+            # Started in between, and on the stack under the client's id.
+            return {"index": 0, "state": RUNNING, "prompt_id": MINE_ID,
+                    "withdrawn": withdrawn}
+
+    standin = StandIn(tmp_path / "standin")
+    asked = []
+
+    async def stack_queue(url):
+        asked.append(url)
+        return {"queue_running": [], "queue_pending": [[1, MINE_ID, {}, {}, []]]}
+
+    standin._get_json = stack_queue
+    front = Front(STACK, Vramux(), standin)
+    front.private = False
+    async with TestClient(TestServer(front.app())) as client:
+        resp = await client.post("/queue", json={"delete": [MINE_ID]})
+        assert resp.status == 200
+    assert calls == [("job-1", 0, False), ("job-1", 0, True)]
+    assert asked == ["http://127.0.0.1:1/queue"], "the stack's queue, read after the handing over"
+    await standin.close()
+
+
+async def test_a_job_queued_on_vramux_itself_is_in_the_fronts_history_under_the_id_it_lists(
+        rig, monkeypatch):
+    # A bare graph sent to vramux's own job route has no id until the stack
+    # gives it one, and never gets one if the stack refuses it. The front
+    # lists it under its place in its job, and answers for it under that.
+    r = await rig()
+    r.fake.refuse = {0}
+    job = r.store.submit(STACK, [GRAPH])
+    flip_now(r, monkeypatch)
+    await stopped_after_render(r)
+    listed = await (await r.front.get("/history")).json()
+    assert list(listed) == [f"{job.id}-0"]
+    one = await (await r.front.get(f"/history/{job.id}-0")).json()
+    assert one == listed and one[f"{job.id}-0"]["status"]["status_str"] == "error"
