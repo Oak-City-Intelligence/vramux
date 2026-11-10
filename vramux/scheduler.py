@@ -507,8 +507,9 @@ class Scheduler:
                 self._away[spec.tag] = time.monotonic() + _FRONT_RETRY
                 if spec.tag not in self._away_logged:
                     self._away_logged.add(spec.tag)
-                    log.warning("%s: its front (127.0.0.1:%d) is not answering — the card "
-                                "stays where it is until it does", spec.tag, spec.front_port)
+                    log.warning("%s: its front (127.0.0.1:%d) is not answering on %s — the "
+                                "card stays where it is until it does", spec.tag,
+                                spec.front_port, front_socket(spec.front_port))
                 if self.window is not None and self.window["model"] == spec.tag:
                     # A window is for somebody at the stack's UI, which is the
                     # front's address. Left open it would keep every other
