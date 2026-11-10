@@ -27,6 +27,7 @@ from .lease import (
 )
 from .jobs import JobStore, default_jobs_file
 from .observer import CostCache, Observer
+from .private import answering, ensure_run_dir, fits, own_socket
 from .registry import ModelRegistry
 from .router import make_app
 from .residency import (
@@ -38,7 +39,30 @@ from .residency import (
     ResidencyArbiter,
 )
 from .scheduler import Scheduler
-from .standin import StandIn, default_standin_dir
+
+
+def _socket_for_fronts(port: int):
+    """The socket file a front reaches this vramux on, or None if there is
+    none to be had. Never a reason not to serve: without it the port works
+    as ever, and only an entry with a front goes unanswered."""
+    log = logging.getLogger("vramux")
+    try:
+        ensure_run_dir()
+    except OSError as exc:
+        log.error("no socket file for fronts (%s): an entry with a front_port will "
+                  "not be answered", exc)
+        return None
+    path = own_socket(port)
+    if not fits(path):
+        log.error("no socket file for fronts: %s is too long a path for one (set "
+                  "VRAMUX_RUN_DIR to a shorter directory); an entry with a front_port "
+                  "will not be answered", path)
+        return None
+    if answering(path):
+        # Binding would take the file from under whoever is answering on it.
+        log.error("%s is already answered by another vramux; leaving it alone", path)
+        return None
+    return str(path)
 
 
 def _serve(args: argparse.Namespace) -> None:
@@ -86,15 +110,18 @@ def _serve(args: argparse.Namespace) -> None:
     # The card's two tenants. Always built — it does nothing until a model
     # with `jobs:` has a job — so the job API answers the same on every box.
     store = JobStore(default_jobs_file())
-    # What fronted entries keep between flips: snapshots, held uploads,
-    # copies of outputs. Only written to once an entry has a `front_port`.
-    scheduler = Scheduler(registry, arbiter, store, StandIn(default_standin_dir(), store))
+    scheduler = Scheduler(registry, arbiter, store)
     app = make_app(registry, arbiter, broker, scheduler)
     # aiohttp waits 60s by default for open requests to finish before cleanup,
     # and a `vramux top` console or a long generation keeps one open for good.
     # systemd's stop timeout is shorter, so cleanup never ran and the process
     # was SIGKILLed with its containers still up. Five seconds, then cleanup.
-    web.run_app(app, host=args.host, port=args.port, print=None, shutdown_timeout=5)
+    # Beside the port, a socket file only this user can open: where a front
+    # reaches vramux, and the one place a caller is believed about who it
+    # speaks for (`private.py`). The port is bound first, so a second vramux
+    # started on a port in use fails before it touches the file.
+    web.run_app(app, host=args.host, port=args.port, path=_socket_for_fronts(args.port),
+                print=None, shutdown_timeout=5)
 
 
 def _remote_state(host: str, port: int) -> dict:

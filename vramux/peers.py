@@ -12,6 +12,12 @@ the router compares it with an entry's `allow_uids`. None — not found, a
 table that cannot be read, a caller in another network namespace — is refused
 there, never guessed at.
 
+One kind of caller is told apart another way: a front, which accepts its
+clients on its own port and so is the only process that can see who they
+are. It reaches vramux on vramux's socket file (`private.py`), not on the
+port, and names each client there in `X-Vramux-For-Uid`. On the port that
+header means nothing, whoever sends it.
+
 The reader is injectable so a test can hand it a table without a kernel.
 """
 
@@ -32,6 +38,10 @@ TABLES = ("/proc/net/tcp", "/proc/net/tcp6")
 _NOT_LIVE = {"06", "0A"}
 
 Address = Tuple[object, int]
+
+# How a front names the user it forwards for, on vramux's socket file: a uid,
+# or anything else ("unknown") for a caller it could not find.
+FOR_UID = "X-Vramux-For-Uid"
 
 
 def _read(path: str) -> str:
@@ -97,7 +107,8 @@ class PeerUids:
         return None
 
     def uid_of(self, request) -> Optional[int]:
-        """The calling user's uid, or None. Cached on the request."""
+        """The uid owning the socket a request arrived from, or None. Cached
+        on the request."""
         try:
             return request["vramux_uid"]
         except (KeyError, TypeError):
@@ -116,6 +127,18 @@ class PeerUids:
         except TypeError:
             pass
         return uid
+
+
+def named_uid(value: str) -> Optional[int]:
+    """The uid a front names, or None when it names none."""
+    value = value.strip()
+    # A uid is thirty-two bits: ten digits at most.
+    return int(value) if value.isascii() and value.isdigit() and len(value) <= 10 else None
+
+
+def name_uid(uid: Optional[int]) -> str:
+    """A uid as a front is named it, or names it: `named_uid` reads it back."""
+    return "unknown" if uid is None else str(uid)
 
 
 def describe(uid: Optional[int]) -> str:

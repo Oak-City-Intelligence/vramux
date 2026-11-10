@@ -24,7 +24,18 @@ Two of those arguments come up often enough to state here:
   resident down with it. Opening that up is a roadmap stage with a measurement
   gate in front of it, not a constant to raise.
 
-If a change touches either, open an issue before the pull request.
+- **What one backend's API looks like is not vramux's to know.** vramux
+  decides when a backend holds the card; a program that answers in a
+  backend's place, in that backend's own API, is a *front* and lives under
+  `adapters/`, importing nothing from here and asking over the HTTP routes
+  (`DESIGN.md` §8.1). The scheduler speaks exactly as much of a job kind as
+  running a job takes (for `jobs: comfy`: submit a prompt, read its history
+  and the queue). A patch that teaches `vramux/` anything more of one
+  product — another route, an error shape, a file format — belongs in its
+  front instead, and two tests hold the line from each side
+  (`tests/test_separation.py` and the front's `test_separate.py`).
+
+If a change touches any of these, open an issue before the pull request.
 
 ## Development setup
 

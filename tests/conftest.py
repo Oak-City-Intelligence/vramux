@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Iterable, List
 
@@ -115,13 +117,61 @@ def docker_calls(log: Path) -> List[str]:
     return log.read_text().splitlines() if log.is_file() else []
 
 
+def short_dir() -> Path:
+    """A fresh directory with a short path: a socket file's path may not be
+    long (about a hundred bytes), and pytest's own temp trees are."""
+    base = tempfile.gettempdir()
+    return Path(tempfile.mkdtemp(prefix="vx-", dir=base if len(base) < 40 else "/tmp"))
+
+
+async def serve_privately(server, path) -> None:
+    """Serve a started test server's app on a socket file as well, as vramux
+    serves its own beside its port."""
+    from aiohttp import web
+
+    await web.UnixSite(server.runner, str(path)).start()
+
+
+class Private:
+    """A client of a socket file: a process of the user that owns it, which
+    is the only kind there can be. `get("/gpu/fronts")`, and so on."""
+
+    def __init__(self, path) -> None:
+        import aiohttp
+
+        self.session = aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(path)))
+
+    def _url(self, path: str) -> str:
+        return "http://socket" + path
+
+    async def get(self, path, **kw):
+        return await self.session.get(self._url(path), **kw)
+
+    async def post(self, path, **kw):
+        return await self.session.post(self._url(path), **kw)
+
+    async def delete(self, path, **kw):
+        return await self.session.delete(self._url(path), **kw)
+
+    async def request(self, method, path, **kw):
+        return await self.session.request(method, self._url(path), **kw)
+
+    async def ws_connect(self, path, **kw):
+        return await self.session.ws_connect(self._url(path), **kw)
+
+    async def close(self) -> None:
+        await self.session.close()
+
+
 @pytest.fixture(autouse=True)
 def no_live_config(monkeypatch, tmp_path):
-    """Every test runs away from this machine's configuration and containers:
-    the config and model dir point into an empty temp tree, the working
-    directory is that tree, and `docker` on PATH is a shim that logs the call
-    and fails the test that made it. A test that wants a config writes one and
-    sets `VRAMUX_MODELS_CONFIG` itself, which overrides this."""
+    """Every test runs away from this machine's configuration, containers
+    and socket files: the config and model dir point into an empty temp
+    tree, the working directory is that tree, `docker` on PATH is a shim that
+    logs the call and fails the test that made it, and the directory vramux
+    and a front keep their socket files in is this test's own. A test that
+    wants a config writes one and sets `VRAMUX_MODELS_CONFIG` itself, which
+    overrides this."""
     home = tmp_path / "isolated"
     shim_dir = home / "bin"
     shim_dir.mkdir(parents=True)
@@ -136,8 +186,13 @@ def no_live_config(monkeypatch, tmp_path):
     monkeypatch.setenv("VRAMUX_TEST_DOCKER_LOG", str(log))
     monkeypatch.setenv("PATH", str(shim_dir) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.chdir(home)
+    # The real one holds the socket files a running vramux and its front
+    # answer on: a test that bound a name there would take it from them.
+    run = short_dir()
+    monkeypatch.setenv("VRAMUX_RUN_DIR", str(run))
 
     yield log
 
+    shutil.rmtree(run, ignore_errors=True)
     calls = docker_calls(log)
     assert not calls, f"this test ran docker: {calls}"

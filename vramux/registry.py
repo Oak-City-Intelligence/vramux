@@ -180,11 +180,13 @@ class ModelSpec:
     # the card's state — answers these uids and refuses everybody else,
     # including root unless 0 is listed. None = no identity check.
     allow_uids: Optional[frozenset] = None
-    # Loopback port where vramux stands in for this workflow server at root
-    # paths (`standin.py`): it answers from snapshots and the job store while
-    # the stack is stopped, proxies while it runs, and turns `POST /prompt`
-    # into a render job. Needs `jobs: comfy`; the stack's own `port` then
-    # moves to one nothing else uses.
+    # Loopback port where a front answers for this model: a separate process
+    # that speaks the backend's own API to its clients whether the backend is
+    # running or not, and turns the work they send into render jobs. vramux
+    # does not serve the port. It starts the stack only for queued work,
+    # stops it after every batch, reaches it through the front while it runs,
+    # and hands `/m/{tag}/...` to the front. Needs `jobs: comfy`; the stack's
+    # own `port` then moves to one nothing else uses.
     front_port: Optional[int] = None
     # --- render jobs (see `scheduler.py`) -------------------------------------
     # `jobs: comfy` makes this model take batches of workflows on

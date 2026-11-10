@@ -11,7 +11,7 @@ import datetime
 
 import pytest
 
-from vramux.workflow import Refused, convert, is_saved_workflow
+from workflow_front.workflow import Refused, convert, is_saved_workflow
 
 DEFS = {
     "CheckpointLoader": {

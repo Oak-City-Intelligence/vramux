@@ -154,17 +154,19 @@ class Workflow:
     outputs: List[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
     attempts: int = 0
-    # Submitted through a stand-in front (`standin.py`): the prompt id vramux
-    # handed the client, the queue number, and the client's own submit fields
+    # Submitted as a whole submit body (`prompts` on `POST /gpu/jobs`, which
+    # is how a front submits for its client): the prompt id the submitter was
+    # answered with, the queue number, and the body's other fields
     # (client_id, extra_data, ...), which go to the stack with the prompt so
     # its history and progress messages match what the client was told.
     front: Optional[Dict[str, Any]] = None
-    # The stack's history entry for the prompt, minus the graph, kept so the
-    # front can answer `/history` after the stack has stopped.
+    # The stack's history entry for the prompt, minus the graph. Kept for a
+    # fronted entry, whose stack is stopped after the batch: its front
+    # answers `/history` from this.
     history: Optional[Dict[str, Any]] = None
-    # Deleted from the stack's own queue by its client, through a front. A
-    # prompt that then vanishes from the stack was withdrawn, not lost, and
-    # is cancelled rather than submitted again.
+    # Deleted from the stack's own queue by its client. A prompt that then
+    # vanishes from the stack was withdrawn, not lost, and is cancelled
+    # rather than submitted again.
     withdrawn: bool = False
 
     @property
@@ -220,20 +222,29 @@ class Job:
         """What still needs the card: pending, or running with a result unseen."""
         return [w for w in self.workflows if w.state in (PENDING, RUNNING)]
 
-    def to_json(self, with_prompt: bool = False) -> Dict[str, Any]:
+    def to_json(self, with_prompt: bool = False, open_prompts: bool = False) -> Dict[str, Any]:
+        """`open_prompts` adds the graph of each workflow that still needs
+        the card, which is what a queue listing shows."""
         return {
             "id": self.id, "model": self.model, "state": self.state,
             "created": _iso(self.created), "started": _iso(self.started),
-            "finished": _iso(self.finished), "uid": self.uid,
-            "workflows": [w.to_json(with_prompt) for w in self.workflows],
+            "finished": _iso(self.finished),
+            # The same moments to the clock's own precision: two jobs that
+            # finish within a second still sort.
+            "created_wall": self.created, "finished_wall": self.finished,
+            "uid": self.uid,
+            "workflows": [
+                w.to_json(with_prompt or (open_prompts and w.state in (PENDING, RUNNING)))
+                for w in self.workflows
+            ],
         }
 
 
 def _stored(wf: Workflow) -> Dict[str, Any]:
     """A workflow as the file keeps it. Finished, it drops its graph and the
     client's submit body (a browser sends its whole editor graph along as
-    extra_data); what a front still answers with — the id, the number, the
-    history entry — stays."""
+    extra_data); what its submitter still answers with — the id, the number,
+    the history entry — stays."""
     if wf.state not in TERMINAL:
         return wf.to_json(with_prompt=True)
     row = wf.to_json(with_prompt=False)
@@ -257,12 +268,12 @@ class JobStore:
         self._dirty = False
         self._writer: Optional[asyncio.Task] = None
         self._write_lock = asyncio.Lock()
-        # Called with each finished job the store forgets, so what was kept
-        # beside it (a front's copies of its outputs) goes with it.
+        # Called with each finished job the store forgets.
         self.on_drop: List[Callable[[Job], None]] = []
         # True once the store holds what the file held (or there was no
-        # file). False after a file was set aside: what was kept beside its
-        # jobs must not be swept as if those jobs were gone.
+        # file). False after a file was set aside: what somebody keeps
+        # beside its jobs (a front's copies of their outputs) must not be
+        # swept as if those jobs were gone, so the listings say so.
         self.loaded = path is None
         if path is not None:
             self._load()
@@ -312,7 +323,7 @@ class JobStore:
         return None
 
     def next_number(self) -> int:
-        """The next queue number a front hands out: one past every one so far."""
+        """The next queue number a submit body is given: one past every one so far."""
         return 1 + max(
             (int(w.front.get("number", 0)) for j in self._jobs.values()
              for w in j.workflows if w.front), default=0,

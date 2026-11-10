@@ -1,6 +1,6 @@
 """Check the converter against the editor itself, on every saved graph found.
 
-`vramux/workflow.py` ports the editor's Export (API) step by step. This runs
+`workflow_front/workflow.py` ports the editor's Export (API) step by step. This runs
 the real thing beside it: the editor build a stack serves is loaded in a
 headless browser, its API answered from a stand-in snapshot (so no workflow
 server runs and nothing touches the card), each saved graph found under the
@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 
 from aiohttp import web  # noqa: E402
 
-from vramux.workflow import Refused, convert, is_saved_workflow  # noqa: E402
+from workflow_front.workflow import Refused, convert, is_saved_workflow  # noqa: E402
 
 SKIP_DIRS = {"node_modules", ".git", ".cache", "__pycache__", ".venv", "venv"}
 

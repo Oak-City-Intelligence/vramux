@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 
-from vramux.validate import type_fits, validate
+from workflow_front.validate import type_fits, validate
 
 MODELS = [f"m{i}.safetensors" for i in range(21)]
 
