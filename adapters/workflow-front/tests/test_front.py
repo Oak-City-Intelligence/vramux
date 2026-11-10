@@ -1,8 +1,11 @@
-"""The stand-in: a workflow server's API on a front port, answered by vramux
-while the stack is stopped and proxied while the scheduler has it running.
+"""The front: a workflow server's API on a front port, answered while the
+stack is stopped and forwarded while vramux's scheduler has it running.
 
-The arbiter is the fake one the scheduler tests use, so its event log is the
-record of every start and stop; the workflow server is a real aiohttp app.
+Two programs, as in life: a real vramux app on one socket, and the front on
+the entry's `front_port`, which knows vramux only by its address. The
+arbiter is the fake one vramux's scheduler tests use, so its event log is
+the record of every start and stop; the workflow server is a real aiohttp
+app.
 """
 
 from __future__ import annotations
@@ -19,14 +22,21 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from vramux import jobs as jobs_mod, residency, scheduler as sched_mod, standin as standin_mod
-from vramux.jobs import CANCELLED, DONE, JobStore
-from vramux.peers import PeerUids
+from vramux import jobs as jobs_mod, residency, scheduler as sched_mod
+from vramux.jobs import CANCELLED, DONE, PENDING, JobStore
 from vramux.router import ROUTER, make_app
 from vramux.scheduler import RENDER, Scheduler
-from vramux.standin import StandIn
 
-from test_identity import Caller
+from workflow_front import front as front_mod, standin as standin_mod
+from workflow_front.core import SELF, Core
+from workflow_front.peers import FOR_UID, name_uid
+from workflow_front.serve import Fronts
+from workflow_front.standin import StandIn
+
+# vramux's own test helpers (its tests directory is on the path): the guard
+# that keeps a test away from this machine's configuration and containers,
+# and the fakes its scheduler tests drive.
+from conftest import no_live_config  # noqa: F401
 from test_workflow import DEFS, basic, node
 from test_residency import spec
 from test_scheduler import STACK, FakeStack, Reg, StackArbiter, stack_spec, until
@@ -152,13 +162,59 @@ def fast(monkeypatch):
     monkeypatch.setattr(sched_mod, "_WINDOW_POLL", 0.02)
     monkeypatch.setattr(sched_mod, "_HANDOVER_POLL", 0.01)
     monkeypatch.setattr(sched_mod, "_FLIP_RETRY", 0.1)
-    monkeypatch.setattr(standin_mod, "_WS_POLL", 0.02)
+    monkeypatch.setattr(front_mod, "_WS_POLL", 0.02)
     # Nothing flips until a test says so.
     monkeypatch.setattr(sched_mod, "QUIET_GRACE", 3600.0)
 
 
 class Rig:
     pass
+
+
+class Who:
+    """Whom the test's requests are made for.
+
+    The test process is the user vramux and the front run as, so both take
+    its word for whom it forwards: a uid, or None for a caller nobody could
+    find. Left at `SELF` it names nobody and is answered as itself, its
+    socket looked up in the kernel's table like any client's."""
+
+    uid = SELF
+
+
+class Client:
+    """A client of one address that says, on every request, who it is for."""
+
+    def __init__(self, base: str, who: Who) -> None:
+        self.base = base
+        self.who = who
+        self.session = aiohttp.ClientSession()
+
+    def _kw(self, kw):
+        if self.who.uid is not SELF:
+            kw["headers"] = {**(kw.get("headers") or {}), FOR_UID: name_uid(self.who.uid)}
+        return kw
+
+    async def get(self, path, **kw):
+        return await self.session.get(self.base + path, **self._kw(kw))
+
+    async def post(self, path, **kw):
+        return await self.session.post(self.base + path, **self._kw(kw))
+
+    async def delete(self, path, **kw):
+        return await self.session.delete(self.base + path, **self._kw(kw))
+
+    async def ws_connect(self, path, **kw):
+        return await self.session.ws_connect(self.base + path, **self._kw(kw))
+
+    async def close(self):
+        await self.session.close()
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 @pytest.fixture
@@ -168,7 +224,7 @@ async def rig(tmp_path, monkeypatch):
     await stack_server.start_server()
     opened = []
 
-    async def build(allow_uids=None, serve_fronts=False, front_port=1):
+    async def build(allow_uids=None, front=True):
         r = Rig()
         r.fake = fake
         r.arbiter = StackArbiter(str(stack_server.make_url("")).rstrip("/"),
@@ -179,26 +235,31 @@ async def rig(tmp_path, monkeypatch):
 
         r.arbiter.reconcile = no_reconcile
         extra = {"allow_uids": frozenset(allow_uids), "private": True} if allow_uids else {}
-        r.stack = stack_spec(front_port=front_port, **extra)
+        r.port = _free_port()
+        r.stack = stack_spec(front_port=r.port, **extra)
         r.store = JobStore(tmp_path / "jobs.json")
-        r.standin = StandIn(tmp_path / "standin", r.store)
-        r.sch = Scheduler(Reg(r.stack, spec(LLM)), r.arbiter, r.store, r.standin)
-        r.caller = Caller()
-        app = make_app(Reg(r.stack, spec(LLM)), r.arbiter, scheduler=r.sch,
-                       identity=PeerUids(r.caller.read), serve_fronts=serve_fronts)
-        r.main = TestClient(TestServer(app))
-        await r.main.start_server()
+        r.sch = Scheduler(Reg(r.stack, spec(LLM)), r.arbiter, r.store)
+        # vramux: its own app on its own socket, callers read off the kernel.
+        app = make_app(Reg(r.stack, spec(LLM)), r.arbiter, scheduler=r.sch)
+        server = TestClient(TestServer(app))
+        await server.start_server()
         r.router = app[ROUTER]
-        r.front = TestClient(TestServer(r.router.front(STACK).app()))
-        await r.front.start_server()
-        opened.extend([r.front, r.main])
+        r.caller = Who()
+        r.main = Client(str(server.make_url("")).rstrip("/"), r.caller)
+        # The front: another program, told nothing but where vramux is.
+        r.standin = StandIn(tmp_path / "standin")
+        r.fronts = Fronts(Core(r.main.base), r.standin)
+        r.front = Client(f"http://127.0.0.1:{r.port}", r.caller)
+        opened.extend([r.front, r.main, r.fronts, server])
+        if front:
+            await r.fronts.sync()
         await r.arbiter.acquire(spec(LLM))
         r.arbiter.release(LLM)
         return r
 
     yield build
-    for client in opened:
-        await client.close()
+    for thing in opened:
+        await thing.close()
     await stack_server.close()
 
 
@@ -309,7 +370,7 @@ async def test_a_prompt_the_server_would_refuse_is_refused_at_once_and_queues_no
     # the server would swap in for it are known.
     odd = {"5": {"class_type": "Gone", "inputs": {}}, **GRAPH}
     assert (await r.front.post("/prompt", json={"prompt": odd})).status == 200
-    r.standin._keep_snapshot(r.stack, {"/object_info": {"KSampler": {}, "SaveImage": {}},
+    r.standin._keep_snapshot(STACK, {"/object_info": {"KSampler": {}, "SaveImage": {}},
                                        "/node_replacements": {"Old": [{}]}})
     missing = await r.front.post("/prompt", json={"prompt": odd})
     assert missing.status == 400
@@ -375,7 +436,7 @@ async def test_outputs_are_served_after_the_stack_stops(rig, monkeypatch, tmp_pa
     for path in [tmp_path / "standin", *(tmp_path / "standin").rglob("*")]:
         if path.is_dir():
             assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
-    # The copy goes with the job: unservable the moment the store forgets it,
+    # The copy goes with the job: unservable the moment vramux forgets it,
     # before (and whether or not) the removal on disk has run.
     removals = []
     monkeypatch.setattr(standin_mod.shutil, "rmtree", lambda path, *a, **kw: removals.append(path))
@@ -384,6 +445,9 @@ async def test_outputs_are_served_after_the_stack_stops(rig, monkeypatch, tmp_pa
     r.store.changed()
     assert r.store.get(job.id) is None
     assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 404
+    assert removals == []
+    # Removed the next time the front asks vramux which jobs it still keeps.
+    await r.fronts.sync()
     await until(lambda: removals)
     assert removals[0].name == job.id
 
@@ -431,10 +495,11 @@ async def test_history_survives_a_restart(rig, monkeypatch, tmp_path):
     flip_now(r, monkeypatch)
     await stopped_after_render(r)
     await r.store.flush()
+    # Both programs start again: vramux reads its job file back, and the
+    # front finds what it kept on disk.
+    r.sch.store = JobStore(tmp_path / "jobs.json")
     await r.standin.close()
-    store = JobStore(tmp_path / "jobs.json")
-    r.sch.store = store
-    r.sch.standin = StandIn(tmp_path / "standin", store)
+    r.fronts.standin = r.fronts.front(STACK).standin = StandIn(tmp_path / "standin")
     entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
     assert entry["status"]["status_str"] == "success"
     assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 200
@@ -521,7 +586,7 @@ async def test_while_running_requests_and_the_socket_are_proxied(rig, monkeypatc
     r.fake.gate = asyncio.Event()
     pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
     flip_now(r, monkeypatch)
-    await until(lambda: r.router.front(STACK).up() is not None and r.fake.bodies)
+    await until(lambda: r.sch.serving(STACK) is not None and r.fake.bodies)
 
     stats = await (await r.front.get("/system_stats")).json()
     assert stats == {"system": {"os": "posix"}, "devices": [{"name": "card"}]}, "the stack's own"
@@ -585,7 +650,7 @@ async def test_a_saved_workflow_waits_for_node_definitions_and_queues_nothing(ri
 
 async def test_a_saved_workflow_is_converted_then_queued_or_only_converted(rig, monkeypatch):
     r = await rig()
-    r.standin._keep_snapshot(r.stack, {"/object_info": DEFS})
+    r.standin._keep_snapshot(STACK, {"/object_info": DEFS})
     converted = await r.front.post("/workflow/convert", json=saved())
     assert converted.status == 200
     body = await converted.json()
@@ -612,7 +677,7 @@ async def test_a_saved_workflow_is_converted_then_queued_or_only_converted(rig, 
 
 async def test_a_saved_workflow_that_cannot_be_converted_is_refused_naming_the_node(rig):
     r = await rig()
-    r.standin._keep_snapshot(r.stack, {"/object_info": DEFS})
+    r.standin._keep_snapshot(STACK, {"/object_info": DEFS})
     wf = saved()
     wf["nodes"].append(node(30, "Gone", [1], title="Old upscaler"))
     for path in ("/prompt", "/api/prompt", "/workflow/convert"):
@@ -632,7 +697,7 @@ async def test_a_saved_workflow_that_cannot_be_converted_is_refused_naming_the_n
 async def test_a_prompt_the_server_would_fail_validating_is_refused_without_a_swap(rig, monkeypatch):
     from test_validate import GOOD, ROUTES, bad
     r = await rig()
-    r.standin._keep_snapshot(r.stack, ROUTES)
+    r.standin._keep_snapshot(STACK, ROUTES)
     flux = bad(**{"1__unet_name": "flux1-dev.safetensors"})
     resp = await r.front.post("/prompt", json={"prompt": flux})
     assert resp.status == 400
@@ -660,7 +725,7 @@ async def test_a_prompt_the_server_would_fail_validating_is_refused_without_a_sw
 
 async def test_a_saved_workflow_is_validated_on_convert_when_asked(rig):
     r = await rig()
-    r.standin._keep_snapshot(r.stack, {"/object_info": DEFS, "/models/checkpoints": ["a.safetensors"]})
+    r.standin._keep_snapshot(STACK, {"/object_info": DEFS, "/models/checkpoints": ["a.safetensors"]})
     wf = saved()
     plain = await (await r.front.post("/workflow/convert", json={"workflow": wf})).json()
     checked = await r.front.post("/workflow/convert", json={"workflow": wf, "validate": True})
@@ -669,8 +734,8 @@ async def test_a_saved_workflow_is_validated_on_convert_when_asked(rig):
 
     ckpt = next(n for n in wf["nodes"] if n["type"] == "CheckpointLoader")
     ckpt["widgets_values"] = ["b.safetensors"]
-    r.standin._keep_snapshot(r.stack, {"/models/checkpoints": ["a.safetensors", "b.safetensors"]})
-    r.standin._keep_snapshot(r.stack, {"/object_info": {**DEFS, "CheckpointLoader": {
+    r.standin._keep_snapshot(STACK, {"/models/checkpoints": ["a.safetensors", "b.safetensors"]})
+    r.standin._keep_snapshot(STACK, {"/object_info": {**DEFS, "CheckpointLoader": {
         **DEFS["CheckpointLoader"],
         "input": {"required": {"ckpt_name": [["a.safetensors"], {}]}}}}})
     refused = await r.front.post("/workflow/convert", json={"workflow": wf, "validate": True})
@@ -712,19 +777,14 @@ async def test_the_front_answers_a_uid_it_does_not_list_as_if_it_were_not_there(
 # ---- the listener ----------------------------------------------------------------------
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-async def test_vramux_listens_on_the_front_port(rig):
-    port = _free_port()
-    r = await rig(serve_fronts=True, front_port=port)
-    async with aiohttp.ClientSession() as session:
-        async with session.get(f"http://127.0.0.1:{port}/system_stats") as resp:
-            assert resp.status == 200
-            assert (await resp.json())["vramux"]["stack"] == "stopped"
+async def test_the_front_listens_on_the_port_vramux_names_for_it(rig):
+    r = await rig(front=False)
+    with pytest.raises(aiohttp.ClientConnectorError):
+        await r.front.get("/system_stats")
+    await r.fronts.sync()
+    resp = await r.front.get("/system_stats")
+    assert resp.status == 200
+    assert (await resp.json())["vramux"]["stack"] == "stopped"
 
 
 # ---- nothing but the scheduler moves a running render --------------------------------
@@ -735,7 +795,7 @@ async def test_auto_never_resolves_to_a_fronted_stack(rig, monkeypatch):
     r.fake.gate = asyncio.Event()
     await r.front.post("/prompt", json={"prompt": GRAPH})
     flip_now(r, monkeypatch)
-    await until(lambda: r.router.front(STACK).up() is not None)
+    await until(lambda: r.sch.serving(STACK) is not None)
     # The stack is the hottest resident and listed first; auto is the chat model.
     assert r.router._resolve_spec("auto").tag == LLM
     r.fake.gate.set()
@@ -747,7 +807,7 @@ async def test_a_running_render_is_not_evicted_by_hand(rig, monkeypatch):
     r.fake.gate = asyncio.Event()
     await r.front.post("/prompt", json={"prompt": GRAPH})
     flip_now(r, monkeypatch)
-    await until(lambda: r.router.front(STACK).up() is not None)
+    await until(lambda: r.sch.serving(STACK) is not None)
     for resp in (
         await r.main.post("/gpu/evict", json={"tag": STACK}),
         await r.main.post("/api/generate", json={"model": STACK, "keep_alive": 0}),
@@ -822,7 +882,7 @@ async def test_held_uploads_expire_and_are_capped(rig, monkeypatch, tmp_path):
     # A day later, nothing has run: it goes, at boot or at the next upload.
     old = held.with_name(str(int(held.name) - int(standin_mod.UPLOAD_TTL_S * 1e9) - 1))
     held.rename(old)
-    StandIn(tmp_path / "standin", r.store)
+    StandIn(tmp_path / "standin")
     assert r.standin.held_uploads(STACK) == []
     assert (await r.front.post("/upload/image", data=form(b"12345678"))).status == 200
 
@@ -842,7 +902,7 @@ async def test_forgetting_a_job_removes_its_copies_off_the_event_loop(rig, monke
     job = r.store.submit(STACK, [GRAPH])
     copy = r.standin.root / "stack_1" / "outputs" / job.id
     copy.mkdir(parents=True)
-    r.standin.forget_job(job)
+    r.standin.forget_job(STACK, job.id)
     await until(lambda: seen)
     assert seen == [False] and not copy.exists()
 
@@ -866,9 +926,9 @@ async def test_a_server_that_ignores_the_prompt_id_is_mapped_and_logged(rig, mon
 
 async def test_every_prompt_and_conversion_logs_who_sent_it_and_the_job_keeps_the_uid(rig, caplog):
     r = await rig()
-    caplog.set_level(logging.INFO, logger="vramux.standin")
+    caplog.set_level(logging.INFO, logger="workflow_front.front")
     me = os.getuid()
-    r.caller.uid = me
+    # Nobody named: the front reads the caller off the kernel's socket table.
     sent = await (await r.front.post("/api/prompt", json={"prompt": GRAPH})).json()
     job = r.store.all()[0]
     assert job.uid == me
@@ -886,7 +946,7 @@ async def test_every_prompt_and_conversion_logs_who_sent_it_and_the_job_keeps_th
     assert f"{STACK}: workflow convert (HTTP 503, nothing queued) from uid unknown" in caplog.text
 
     # A saved graph says so: whether agents send them is then on the record.
-    r.standin._keep_snapshot(r.stack, {"/object_info": DEFS})
+    r.standin._keep_snapshot(STACK, {"/object_info": DEFS})
     r.caller.uid = me
     sent = await (await r.front.post("/prompt", json={"prompt": saved(),
                                                       "validate": False})).json()

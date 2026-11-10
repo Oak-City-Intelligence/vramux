@@ -12,6 +12,12 @@ the router compares it with an entry's `allow_uids`. None — not found, a
 table that cannot be read, a caller in another network namespace — is refused
 there, never guessed at.
 
+One caller may speak for another: a process running as the user vramux
+itself runs as. A front (`front_port`) accepts its clients on its own socket,
+so only it can see who they are, and it names them to vramux in
+`X-Vramux-For-Uid`. That user already owns everything vramux keeps, so
+taking its word adds no power; the header from anybody else is ignored.
+
 The reader is injectable so a test can hand it a table without a kernel.
 """
 
@@ -19,6 +25,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import pwd
 from pathlib import Path
 from typing import Callable, Iterator, Optional, Tuple
@@ -32,6 +39,10 @@ TABLES = ("/proc/net/tcp", "/proc/net/tcp6")
 _NOT_LIVE = {"06", "0A"}
 
 Address = Tuple[object, int]
+
+# How a forwarder running as vramux's own user names the user it forwards
+# for: a uid, or anything else ("unknown") for a caller it could not find.
+FOR_UID = "X-Vramux-For-Uid"
 
 
 def _read(path: str) -> str:
@@ -74,8 +85,12 @@ def parse_table(text: str) -> Iterator[Tuple[Address, Address, str, int]]:
 class PeerUids:
     """Looks a request's caller up in the kernel's socket tables."""
 
-    def __init__(self, reader: Callable[[str], str] = _read) -> None:
+    def __init__(self, reader: Callable[[str], str] = _read,
+                 operator: Optional[int] = None) -> None:
         self._reader = reader
+        # The uid vramux runs as. A caller with this uid may name the user it
+        # forwards for; nobody else may.
+        self.operator = os.getuid() if operator is None else operator
 
     def lookup(self, peer: Tuple[str, int], local: Tuple[str, int]) -> Optional[int]:
         """The uid owning the socket at `peer` connected to `local`, or None."""
@@ -96,26 +111,63 @@ class PeerUids:
                     return uid
         return None
 
-    def uid_of(self, request) -> Optional[int]:
-        """The calling user's uid, or None. Cached on the request."""
+    def peer_uid(self, request) -> Optional[int]:
+        """The uid owning the socket this request arrived on, or None."""
+        transport = getattr(request, "transport", None)
+        if transport is None:
+            return None
+        peer = transport.get_extra_info("peername")
+        local = transport.get_extra_info("sockname")
+        if not (peer and local):
+            return None
+        return self.lookup(tuple(peer[:2]), tuple(local[:2]))
+
+    def is_operator(self, request) -> bool:
+        """Whether the caller runs as vramux's own user and speaks for itself."""
+        return (self.peer_uid(request) == self.operator
+                and _header(request, FOR_UID) is None)
+
+    def uid_of(self, request, forwarded: bool = True) -> Optional[int]:
+        """The calling user's uid, or None. Cached on the request.
+
+        With `forwarded`, a caller running as vramux's own user that sends
+        `X-Vramux-For-Uid` is answered as the user it names, and as nobody
+        when what it names is not a uid: never as itself.
+        """
         try:
             return request["vramux_uid"]
         except (KeyError, TypeError):
             pass
-        uid = None
-        transport = getattr(request, "transport", None)
-        if transport is not None:
-            peer = transport.get_extra_info("peername")
-            local = transport.get_extra_info("sockname")
-            if peer and local:
-                uid = self.lookup(tuple(peer[:2]), tuple(local[:2]))
+        uid = self.peer_uid(request)
         if uid is None:
-            log.debug("no uid found for a caller at %s", transport and transport.get_extra_info("peername"))
+            transport = getattr(request, "transport", None)
+            log.debug("no uid found for a caller at %s",
+                      transport and transport.get_extra_info("peername"))
+        elif forwarded and uid == self.operator:
+            named = _header(request, FOR_UID)
+            if named is not None:
+                uid = named_uid(named)
         try:
             request["vramux_uid"] = uid
         except TypeError:
             pass
         return uid
+
+
+def _header(request, name: str) -> Optional[str]:
+    headers = getattr(request, "headers", None)
+    return headers.get(name) if headers is not None else None
+
+
+def named_uid(value: str) -> Optional[int]:
+    """The uid a forwarder names, or None when it names none."""
+    value = value.strip()
+    return int(value) if value.isascii() and value.isdigit() else None
+
+
+def name_uid(uid: Optional[int]) -> str:
+    """A uid as a forwarder names it: `named_uid` reads it back."""
+    return "unknown" if uid is None else str(uid)
 
 
 def describe(uid: Optional[int]) -> str:

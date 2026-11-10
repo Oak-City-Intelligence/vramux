@@ -26,6 +26,14 @@ A language-model client therefore waits at most one drain window, not one
 handover per render. Both handovers are timed and kept, because whether a
 batch trigger pays for its latency is a question only the measured cost of a
 flip can answer.
+
+An entry with a `front_port` has a front: a separate process that answers the
+stack's own API to its clients whether the stack runs or not. Such a stack
+runs only for queued work — it is stopped at every flip back — and the
+scheduler reaches it through that front (`FRONT_STACK`), so the front sees
+each prompt go in and each result come out and can keep what its clients
+will ask it for once the stack is gone. The front is asked whether it is
+there before the card moves for it, and told before its stack is stopped.
 """
 
 from __future__ import annotations
@@ -40,7 +48,6 @@ from urllib.parse import urlencode
 
 import aiohttp
 
-from .backends import http_queue_depth
 from .jobs import MAX_ATTEMPTS, RUNNING, Job, JobStore, Workflow, _iso
 from .registry import ModelRegistry, ModelSpec
 from .residency import ResidencyArbiter
@@ -105,6 +112,29 @@ _HTTP_TIMEOUT = 60.0
 # carries is looked for before anything is submitted again.
 _PROMPT_TIMEOUT = 60.0
 
+# Where a front answers the scheduler, on its own port: `GET` says it is
+# there, `DELETE` tells it its stack is about to stop, and anything below it
+# is the stack itself, forwarded. Each request names the stack's real address
+# and the moment this render began, so the front needs to ask nobody.
+FRONT_STACK = "/vramux/stack"
+UPSTREAM_HEADER = "X-Vramux-Upstream"
+SINCE_HEADER = "X-Vramux-Since"
+
+# What a front answers when the stack behind it does not: the stack was not
+# reached, which is not its verdict on what was sent.
+_NOT_REACHED = (502, 504)
+
+# How long a front has to say it is there before a flip, how soon it is asked
+# again when it does not, and how long it may hold its stack's stop to finish
+# what it is reading from it.
+_FRONT_PROBE = 5.0
+_FRONT_RETRY = 5.0
+FRONT_STOP_WAIT = 6.0
+
+
+def front_stack_url(spec: ModelSpec) -> str:
+    return f"http://127.0.0.1:{spec.front_port}{FRONT_STACK}"
+
 
 class _Lost(Exception):
     """The stack stopped answering mid-drain. Running work is settled on the
@@ -153,35 +183,6 @@ def outputs_of(entry: Dict[str, Any], tag: str) -> List[Dict[str, Any]]:
     return rows
 
 
-def without_outputs(entry: Dict[str, Any], missing: List[Dict[str, Any]],
-                    prompt_id: Optional[str]) -> Dict[str, Any]:
-    """A history entry less the outputs vramux could not keep, with a status
-    message naming them, where a polling client already reads."""
-    gone = {(r["filename"], r["subfolder"], r["type"]) for r in missing}
-    outputs: Dict[str, Any] = {}
-    for node, out in (entry.get("outputs") or {}).items():
-        if not isinstance(out, dict):
-            outputs[node] = out
-            continue
-        kept = {}
-        for kind, items in out.items():
-            if isinstance(items, list):
-                items = [i for i in items if not (
-                    isinstance(i, dict) and (i.get("filename"), i.get("subfolder", ""),
-                                             i.get("type", "output")) in gone)]
-            kept[kind] = items
-        outputs[node] = kept
-    status = dict(entry.get("status") or {})
-    status["messages"] = list(status.get("messages") or []) + [["vramux_outputs_missing", {
-        "prompt_id": prompt_id,
-        "files": [{"filename": r["filename"], "subfolder": r["subfolder"], "type": r["type"]}
-                  for r in missing],
-        "message": "the workflow finished, but vramux could not keep a copy of these "
-                   "outputs before the stack stopped; they are not served here",
-    }]]
-    return {**entry, "outputs": outputs, "status": status}
-
-
 def _excerpt(raw: bytes, most: int = 2048) -> str:
     """The start of a body, as text, for an error message."""
     text = raw[:most].decode("utf-8", "replace").strip()
@@ -207,16 +208,18 @@ class Scheduler:
 
     def __init__(
         self, registry: ModelRegistry, arbiter: ResidencyArbiter, store: JobStore,
-        standin=None,
     ) -> None:
         self.registry = registry
         self.arbiter = arbiter
         self.store = store
-        # What a fronted entry (`front_port`) keeps between flips: snapshots,
-        # held uploads, copies of outputs. `standin.StandIn`, or None.
-        self.standin = standin
         self.mode = LLM
         self.render_model: Optional[str] = None
+        # Wall time the render in progress began, None in llm mode. A front
+        # tells one render of its stack from the next by it.
+        self.render_since: Optional[float] = None
+        # What every request of this render to a fronted stack carries.
+        self._via: Dict[str, str] = {}
+        self._front_away_logged = False
         self.window: Optional[Dict[str, Any]] = None
         self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
@@ -263,8 +266,6 @@ class Scheduler:
         if self._session is not None:
             await self._session.close()
             self._session = None
-        if self.standin is not None:
-            await self.standin.close()
         await self.store.flush()
 
     def wake(self) -> None:
@@ -278,6 +279,56 @@ class Scheduler:
 
     def _job_specs(self) -> List[ModelSpec]:
         return [s for s in self.registry.all() if s.jobs]
+
+    # ---- a fronted entry ------------------------------------------------------
+
+    def serving(self, tag: str) -> Optional[str]:
+        """The stack's base URL while a render has it up, else None."""
+        if self.mode != RENDER or self.render_model != tag:
+            return None
+        loading = self.arbiter.loading
+        if loading is not None and loading.get("tag") == tag:
+            return None
+        resident = next((r for r in self.arbiter.residents if r.tag == tag), None)
+        if resident is None or not resident.backend.alive():
+            return None
+        return self.arbiter.upstream_for(tag)
+
+    def _stack(self, spec: ModelSpec) -> str:
+        """Where this render's requests to `spec`'s stack go: the stack, or
+        for a fronted entry its front, told where the stack is."""
+        upstream = self.arbiter.upstream_for(spec.tag)
+        if spec.front_port is None:
+            self._via = {}
+            return upstream
+        self._via = {UPSTREAM_HEADER: upstream, SINCE_HEADER: repr(self.render_since)}
+        return front_stack_url(spec)
+
+    async def _front_answers(self, spec: ModelSpec) -> bool:
+        """Whether `spec`'s front is there. Asked before the card moves: a
+        stack whose front is away would be started with nobody to keep what
+        it renders, and stopped with its results still on it."""
+        assert self._session is not None
+        try:
+            async with self._session.get(
+                front_stack_url(spec), timeout=aiohttp.ClientTimeout(total=_FRONT_PROBE),
+            ) as resp:
+                return resp.status == 200
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return False
+
+    async def _front_stopping(self, spec: ModelSpec) -> None:
+        """Tell a front its stack is about to stop and wait, a bounded time,
+        for it to finish what it is reading from it."""
+        assert self._session is not None
+        try:
+            async with self._session.delete(
+                front_stack_url(spec), headers=self._via,
+                timeout=aiohttp.ClientTimeout(total=FRONT_STOP_WAIT),
+            ) as resp:
+                await resp.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            log.info("%s: its front did not answer the stop notice (%s)", spec.tag, exc)
 
     # ---- the window -----------------------------------------------------------
 
@@ -384,6 +435,16 @@ class Scheduler:
         return sum(len(j.open_workflows()) for j in self.store.open_jobs(tag))
 
     async def _render(self, spec: ModelSpec, trigger: str) -> None:
+        if spec.front_port is not None:
+            if not await self._front_answers(spec):
+                # Nothing has moved, so asking again soon costs nothing.
+                self._not_before = time.monotonic() + _FRONT_RETRY
+                if not self._front_away_logged:
+                    self._front_away_logged = True
+                    log.warning("%s: its front (127.0.0.1:%d) is not answering — the card "
+                                "stays where it is until it does", spec.tag, spec.front_port)
+                return
+            self._front_away_logged = False
         pending = self._pending_workflows(spec.tag)
         # The drain runs what was pending when the flip was decided, and no
         # more: a steady trickle of submits must not hold the language models
@@ -391,6 +452,7 @@ class Scheduler:
         batch = self.store.open_keys(spec.tag)
         decided = time.monotonic()
         self.mode, self.render_model = RENDER, spec.tag
+        self.render_since = time.time()
         self.arbiter.hold_render(spec.tag)
         if self._watch is not None:
             self._watch.cancel()
@@ -402,6 +464,7 @@ class Scheduler:
             # request until the process exits.
             self.arbiter.release_render()
             self.mode, self.render_model = LLM, None
+            self.render_since = None
             if not isinstance(exc, Exception):
                 raise
             wait = self._failed()
@@ -421,10 +484,6 @@ class Scheduler:
                        timings.get("load_s", 0.0), pending, trigger)
         reason = "drained"
         try:
-            if spec.front_port is not None and self.standin is not None:
-                # Before any prompt, bounded: the uploads its prompts may
-                # name. Beside the batch: a fresh look at what it has installed.
-                await self.standin.stack_up(spec, self.arbiter.upstream_for(spec.tag))
             reason = await self._drain(spec, batch)
         except _Lost as exc:
             reason = f"lost the stack: {exc}"
@@ -435,17 +494,18 @@ class Scheduler:
             self._owed, self._owed_logged = self.arbiter.parked_tokens, False
             self.arbiter.release(spec.tag, scheduled=True)
             if spec.front_port is not None:
-                if self.standin is not None:
-                    try:
-                        await self.standin.stack_down(spec)
-                    except Exception:
-                        log.exception("%s: ending the snapshot failed", spec.tag)
+                try:
+                    await self._front_stopping(spec)
+                except Exception:
+                    log.exception("%s: telling its front of the stop failed", spec.tag)
                 # A fronted stack runs only while work is queued for it. Under
                 # the hold, so the requests parked behind it find an empty card
                 # rather than racing the stop for it.
                 await self._stop_stack(spec)
             self.arbiter.release_render()
             self.mode, self.render_model = LLM, None
+            self.render_since = None
+            self._via = {}
             log.info("render over on %s (%s); %d request(s) were parked",
                      spec.tag, reason, parked)
             self._watch = asyncio.create_task(self._time_to_llm(spec.tag, released, parked))
@@ -479,7 +539,7 @@ class Scheduler:
         return reason
 
     async def _drain_batch(self, spec: ModelSpec, batch: set) -> str:
-        base = self.arbiter.upstream_for(spec.tag)
+        base = self._stack(spec)
         ran = 0
         while True:
             if spec.tag not in {r.tag for r in self.arbiter.residents}:
@@ -596,7 +656,7 @@ class Scheduler:
         try:
             async with self._session.post(
                 f"{base}/prompt",
-                json=self._prompt_body(job, wf),
+                json=self._prompt_body(job, wf), headers=self._via,
                 timeout=aiohttp.ClientTimeout(total=_PROMPT_TIMEOUT),
             ) as resp:
                 raw = await resp.read()
@@ -606,6 +666,12 @@ class Scheduler:
             if await self._adopt(base, job, wf):
                 return
             raise _Lost(f"POST /prompt failed: {exc}") from None
+        if status in _NOT_REACHED:
+            # A gateway's answer, not the stack's: what sits between (a
+            # front) could not reach it. The same as no answer at all.
+            if await self._adopt(base, job, wf):
+                return
+            raise _Lost(f"POST /prompt answered {status}")
         try:
             body = json.loads(raw)
         except ValueError:
@@ -638,11 +704,11 @@ class Scheduler:
             return
         wf.prompt_id = str(body["prompt_id"])
         if wf.front_id and wf.prompt_id != wf.front_id:
-            # A server that does not honour a client's prompt_id. The front
-            # still answers under the id it handed out; the stack's own
+            # A server that does not honour a submitter's prompt_id. The job
+            # still answers under the id that was handed out; the stack's own
             # history and progress messages will carry this one instead.
             log.error("job %s workflow %d: %s ignored the prompt id %s and queued it as %s; "
-                      "the front maps one to the other, but the stack's own history and "
+                      "the job maps one to the other, but the stack's own history and "
                       "socket messages will not match what the client was told",
                       job.id, wf.index, spec.tag, wf.front_id, wf.prompt_id)
         self._submitted.add(wf.prompt_id)
@@ -658,9 +724,10 @@ class Scheduler:
             "extra_data": {"vramux": self._marker(job, wf)},
         }
         if wf.front:
-            # Submitted through a front: the client's own fields, under the
-            # prompt id it was handed, so the stack's history, queue and
-            # progress messages carry the id the client is polling for.
+            # Submitted as a whole submit body: the submitter's own fields,
+            # under the prompt id it was answered with, so the stack's
+            # history, queue and progress messages carry the id its client
+            # is polling for.
             sent = dict(wf.front.get("body") or {})
             extra = sent.get("extra_data") if isinstance(sent.get("extra_data"), dict) else {}
             body = {
@@ -749,17 +816,9 @@ class Scheduler:
     async def _settle(self, spec: ModelSpec, base: str, job: Job, wf: Workflow,
                       entry: Dict) -> None:
         if spec.front_port is not None:
-            if self.standin is not None:
-                # Before the flip back: once the stack stops, vramux's copy is
-                # the only one a client can reach. What could not be kept is
-                # not claimed, and the history says so.
-                try:
-                    missing = await self.standin.keep_outputs(spec, base, job, wf, entry)
-                except Exception:
-                    log.exception("job %s workflow %d: keeping its outputs failed", job.id, wf.index)
-                    missing = outputs_of(entry, spec.tag)
-                if missing:
-                    entry = without_outputs(entry, missing, wf.front_id or wf.prompt_id)
+            # The stack is stopped when the batch ends and its front answers
+            # for it from then on: the entry, as the front handed it over —
+            # less what it could not keep a copy of — stays with the job.
             wf.history = {k: v for k, v in entry.items() if k != "prompt"}
         error = error_of(entry)
         if error is not None:
@@ -773,7 +832,7 @@ class Scheduler:
     async def _get_json(self, url: str) -> Any:
         assert self._session is not None
         try:
-            async with self._session.get(url) as resp:
+            async with self._session.get(url, headers=self._via) as resp:
                 if resp.status != 200:
                     raise _Lost(f"GET {url} answered {resp.status}")
                 return await resp.json(content_type=None)
@@ -803,8 +862,19 @@ class Scheduler:
         history = await self._get_json(f"{base}/history")
         window["baseline"] = set(history) if isinstance(history, dict) else set()
 
+    async def _queue_depth(self, base: str) -> Optional[int]:
+        """Prompts on the stack's queue, running and pending; None if it
+        would not say."""
+        try:
+            queue = await self._get_json(f"{base}/queue")
+        except _Lost:
+            return None
+        if not isinstance(queue, dict):
+            return None
+        return sum(len(v) for v in queue.values() if isinstance(v, list))
+
     async def _window_done(self, base: str, window: Dict[str, Any]) -> bool:
-        depth = await http_queue_depth(base, "/queue")
+        depth = await self._queue_depth(base)
         now = time.monotonic()
         if depth:
             window["queue_empty_since"] = None

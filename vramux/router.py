@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -35,11 +36,11 @@ from .lease import (
     NotGrantable,
     UnknownLease,
 )
-from .peers import PeerUids, describe
+from .jobs import PENDING, RUNNING
+from .peers import FOR_UID, PeerUids, describe, name_uid
 from .registry import ModelRegistry
 from .residency import BackendLoading, ClientGone, ResidencyArbiter
 from .scheduler import Scheduler
-from .standin import Front
 from .translate import (
     _JSON_GRAMMAR,
     _is_load_request,
@@ -185,7 +186,6 @@ class Router:
         broker: Optional[Broker] = None,
         scheduler: Optional[Scheduler] = None,
         identity: Optional[PeerUids] = None,
-        serve_fronts: bool = True,
     ) -> None:
         self.registry = registry
         self.arbiter = arbiter
@@ -194,12 +194,6 @@ class Router:
         # Who is calling, for entries with `allow_uids`. Read only when a
         # route names such an entry, or lists entries while one exists.
         self.identity = identity or PeerUids()
-        # Stand-in fronts (`front_port:`), one per entry, and the listeners
-        # serving them. `serve_fronts=False` builds them without binding,
-        # for a test that serves a front's app itself.
-        self.serve_fronts = serve_fronts
-        self._fronts: Dict[str, Front] = {}
-        self._front_runners: List[web.AppRunner] = []
         self._client_session: Optional[aiohttp.ClientSession] = None
         self.feed = StateFeed(self.state_payload)
 
@@ -218,37 +212,8 @@ class Router:
             # After reconcile: the stack a previous process left up is down,
             # so a restored running workflow is looked up on a fresh stack.
             self.scheduler.start()
-        if self.serve_fronts:
-            await self._start_fronts()
-
-    def front(self, tag: str) -> Front:
-        if tag not in self._fronts:
-            self._fronts[tag] = Front(self, tag)
-        return self._fronts[tag]
-
-    async def _start_fronts(self) -> None:
-        """A listener on loopback per fronted entry, in this process. One that
-        cannot bind is logged and skipped: the rest of vramux still serves."""
-        if self.scheduler is None or self.scheduler.standin is None:
-            return
-        for spec in self.registry.all():
-            if spec.front_port is None:
-                continue
-            runner = web.AppRunner(self.front(spec.tag).app(), access_log=None)
-            await runner.setup()
-            try:
-                await web.TCPSite(runner, "127.0.0.1", spec.front_port).start()
-            except OSError as exc:
-                log.error("%s: cannot listen on front port %d: %s", spec.tag, spec.front_port, exc)
-                await runner.cleanup()
-                continue
-            self._front_runners.append(runner)
-            log.info("%s: fronted on 127.0.0.1:%d", spec.tag, spec.front_port)
 
     async def cleanup(self, _app: web.Application) -> None:
-        for runner in self._front_runners:
-            await runner.cleanup()
-        self._front_runners.clear()
         await self.feed.close()
         if self.scheduler is not None:
             await self.scheduler.close()
@@ -260,6 +225,17 @@ class Router:
 
     # ---- who may see what ------------------------------------------------------
 
+    def caller(self, request) -> Optional[int]:
+        """The uid a request is answered as: the owner of its socket, or,
+        from a front running as vramux's own user, the user that front says
+        it forwards for (`peers.py`). The second is read only while some
+        entry has a front, so a box without one identifies callers exactly
+        as it always did."""
+        if request is None:
+            return None
+        fronts = any(s.front_port is not None for s in self.registry.all())
+        return self.identity.uid_of(request, forwarded=fronts)
+
     def allowed(self, request, spec) -> bool:
         """Whether this request's caller may reach `spec`.
 
@@ -269,7 +245,7 @@ class Router:
         """
         if spec is None or not spec.allow_uids:
             return True
-        uid = self.identity.uid_of(request) if request is not None else None
+        uid = self.caller(request)
         ok = uid is not None and uid in spec.allow_uids
         if not ok:
             log.info("refused a caller (uid %s) on %s", uid, spec.tag)
@@ -279,7 +255,7 @@ class Router:
         """A predicate on tags: what this caller may see in a listing."""
         if not any(s.allow_uids for s in self.registry.all()):
             return lambda _tag: True
-        uid = self.identity.uid_of(request) if request is not None else None
+        uid = self.caller(request)
 
         def ok(tag) -> bool:
             spec = self.registry.get(tag) if tag else None
@@ -591,10 +567,47 @@ class Router:
             return web.json_response({"error": "render jobs are not enabled"}, status=503)
         return None
 
-    def _job_body(self, job) -> dict:
-        body = job.to_json()
+    def _job_body(self, job, open_prompts: bool = False) -> dict:
+        body = job.to_json(open_prompts=open_prompts)
         body["position"] = self.scheduler.store.position(job)
         return body
+
+    def _submit_bodies(self, spec, prompts):
+        """`prompts`, checked: (graphs, what each was submitted with), or the
+        refusal. Each is a whole submit body as the workflow server's own
+        `/prompt` takes one: the graph under `prompt`, and beside it whatever
+        should reach the stack with it. A `prompt_id` is the submitter's to
+        choose and is minted when it gives none; either way it is the id the
+        stack is handed the prompt under, and it is refused while a job on
+        the same model still answers to it."""
+        def bad(why: str, status: int = 400) -> web.Response:
+            return web.json_response({"error": why}, status=status)
+
+        if not isinstance(prompts, list) or not prompts:
+            return bad("prompts must be a non-empty list")
+        store = self.scheduler.store
+        number = store.next_number()
+        graphs, sent, seen = [], [], set()
+        for i, item in enumerate(prompts):
+            graph = item.get("prompt") if isinstance(item, dict) else None
+            if not isinstance(graph, dict) or not graph:
+                return bad(f"prompt {i} must be a submit body: a JSON object whose "
+                           f"`prompt` is a non-empty JSON object (an API-format prompt)")
+            pid = item.get("prompt_id")
+            if pid is None:
+                pid = str(uuid.uuid4())
+            elif not isinstance(pid, str) or not pid:
+                return bad(f"prompt {i}: prompt_id must be a non-empty string")
+            if pid in seen or store.find_prompt(spec.tag, pid):
+                return bad(f"prompt_id {pid} is already in use", status=409)
+            seen.add(pid)
+            graphs.append(graph)
+            sent.append({
+                "prompt_id": pid, "number": number + i,
+                "body": {k: v for k, v in item.items()
+                         if k not in ("prompt", "prompt_id", "number")},
+            })
+        return graphs, sent
 
     async def job_submit(self, request: web.Request) -> web.Response:
         """Queue a batch of workflows and answer at once, whatever holds the card.
@@ -624,6 +637,16 @@ class Router:
         workflows = body.get("workflows")
         if workflows is None and "workflow" in body:
             workflows = [body["workflow"]]
+        sent = None
+        if "prompts" in body:
+            if workflows is not None:
+                return web.json_response(
+                    {"error": "give workflows or prompts, not both"}, status=400,
+                )
+            checked = self._submit_bodies(spec, body["prompts"])
+            if isinstance(checked, web.Response):
+                return checked
+            workflows, sent = checked
         if not isinstance(workflows, list) or not workflows:
             return web.json_response(
                 {"error": "workflows must be a non-empty list"}, status=400,
@@ -635,23 +658,38 @@ class Router:
                               f"(an API-format prompt)"},
                     status=400,
                 )
-        uid = self.identity.uid_of(request)
-        job = self.scheduler.store.submit(spec.tag, workflows, uid=uid)
+        uid = self.caller(request)
+        job = self.scheduler.store.submit(spec.tag, workflows, fronts=sent, uid=uid)
         log.info("%s: job %s (%d workflow(s)) from %s",
                  spec.tag, job.id, len(workflows), describe(uid))
         self.scheduler.wake()
-        return web.json_response(
-            {"id": job.id, "state": job.state, "position": self.scheduler.store.position(job)},
-            status=202,
-        )
+        answer = {"id": job.id, "state": job.state,
+                  "position": self.scheduler.store.position(job)}
+        if sent is not None:
+            # What each submit body was given, for the submitter to answer
+            # its own client with.
+            answer["workflows"] = [
+                {"index": i, "prompt_id": row["prompt_id"], "number": row["number"]}
+                for i, row in enumerate(sent)
+            ]
+        return web.json_response(answer, status=202)
 
     async def job_list(self, request: web.Request) -> web.Response:
+        """Every job the caller may see. `?model=TAG` keeps one model's, and
+        `?prompts=1` adds the graph of each workflow that has not finished:
+        together, a model's queue as its own API would list it."""
         if (refusal := self._jobs_disabled()) is not None:
             return refusal
         visible = self.visible(request)
-        return web.json_response(
-            {"jobs": [self._job_body(j) for j in self.scheduler.store.all() if visible(j.model)]}
-        )
+        model = request.query.get("model")
+        if model:
+            spec = self.registry.get(model)
+            model = spec.tag if spec is not None else model
+        prompts = request.query.get("prompts") not in (None, "", "0", "false")
+        return web.json_response({"jobs": [
+            self._job_body(j, open_prompts=prompts) for j in self.scheduler.store.all()
+            if visible(j.model) and (not model or j.model == model)
+        ]})
 
     async def job_get(self, request: web.Request) -> web.Response:
         if (refusal := self._jobs_disabled()) is not None:
@@ -681,15 +719,86 @@ class Router:
     async def job_cancel(self, request: web.Request) -> web.Response:
         """Cancel what has not started. A prompt already on the stack runs to
         the end — interrupting it would interrupt whatever the stack is
-        running, which need not be ours — and its outputs are kept."""
+        running, which need not be ours — and its outputs are kept.
+
+        `?workflow=N` cancels one workflow of the batch instead of all of
+        it. With `&withdrawn=1` a workflow already handed to the stack is
+        marked withdrawn: its client deleted it from the stack's own queue,
+        so when it vanishes from there it is cancelled, not submitted again.
+        """
         if (refusal := self._jobs_disabled()) is not None:
             return refusal
-        job = self.scheduler.store.get(request.match_info["job_id"])
+        store = self.scheduler.store
+        job = store.get(request.match_info["job_id"])
         if job is None or self.hidden(request, self.registry.get(job.model)):
             return web.json_response({"error": "no such job"}, status=404)
-        self.scheduler.store.cancel(job)
+        index = request.query.get("workflow")
+        if index is None:
+            store.cancel(job)
+        else:
+            if not (index.isascii() and index.isdigit()) or int(index) >= len(job.workflows):
+                return web.json_response({"error": "no such workflow"}, status=404)
+            wf = job.workflows[int(index)]
+            if wf.state == PENDING:
+                store.cancel_workflow(job, wf)
+            elif wf.state == RUNNING and \
+                    request.query.get("withdrawn") not in (None, "", "0", "false"):
+                wf.withdrawn = True
+                store.changed()
         self.scheduler.wake()
         return web.json_response(self._job_body(job))
+
+    # ---- fronts ----------------------------------------------------------------
+
+    def _front_view(self, spec, jobs: bool = False) -> dict:
+        upstream = self.scheduler.serving(spec.tag) if self.scheduler is not None else None
+        view = {
+            "model": spec.tag,
+            "port": spec.front_port,
+            # Whether callers are told apart at all: a front need not look
+            # its clients up for an entry everybody may reach.
+            "private": bool(spec.allow_uids),
+            # Where the stack answers while a render has it up, and when
+            # that render began. Both None while it is stopped.
+            "upstream": upstream,
+            "since": self.scheduler.render_since if upstream is not None else None,
+        }
+        if jobs:
+            view["jobs"] = [j.id for j in self.scheduler.store.all() if j.model == spec.tag]
+        return view
+
+    async def front_list(self, request: web.Request) -> web.Response:
+        """Every entry with a front: what a front process reads to learn
+        which ports to answer on, and for which model.
+
+        The user vramux runs as is shown all of them, each with the ids of
+        the jobs still kept for it — ids only — so a front can drop what it
+        kept beside a job vramux has forgotten. `jobs_loaded` false means
+        the job file could not be read at startup: the ids are not all there
+        ever was. Anybody else is shown the fronts of the entries they may
+        see."""
+        if (refusal := self._jobs_disabled()) is not None:
+            return refusal
+        operator = self.identity.is_operator(request)
+        visible = self.visible(request)
+        body: Dict[str, Any] = {"fronts": [
+            self._front_view(s, jobs=operator) for s in self.registry.all()
+            if s.front_port is not None and (operator or visible(s.tag))
+        ]}
+        if operator:
+            body["jobs_loaded"] = self.scheduler.store.loaded
+        return web.json_response(body)
+
+    async def front_get(self, request: web.Request) -> web.Response:
+        """One fronted entry, as its caller may see it: 404, exactly as for
+        a missing name, for a caller the entry does not answer."""
+        tag = request.match_info["tag"]
+        spec = self.registry.get(tag)
+        if spec is None or self.hidden(request, spec):
+            return self.not_found(tag)
+        if spec.front_port is None or self.scheduler is None:
+            return web.json_response({"error": f"{tag} is not fronted"}, status=404)
+        return web.json_response(self._front_view(spec))
 
     async def window_open(self, request: web.Request) -> web.Response:
         """Hold render mode for a human at the stack's own UI.
@@ -1093,6 +1202,10 @@ class Router:
 
         Websockets are not proxied; a UI that needs one talks to the backend's
         own port after loading it here or via an empty `/api/generate`.
+
+        A fronted entry is the exception to all of it: the request goes to
+        its front, which answers as it does on its own port — nothing is
+        admitted, nothing loads, and a websocket is carried.
         """
         tag = request.match_info["tag"]
         spec = self.registry.get(tag)
@@ -1105,7 +1218,7 @@ class Router:
             )
         if spec.front_port is not None:
             # The same answers as its front port: polling never loads it.
-            return await self.front(spec.tag).handle(request, request.match_info.get("path", ""))
+            return await self._to_front(request, spec)
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return web.json_response(
                 {"error": "websockets are not proxied; use the backend's own port"},
@@ -1143,6 +1256,82 @@ class Router:
                 return resp
         finally:
             self.arbiter.release(spec.tag)
+
+    async def _to_front(self, request: web.Request, spec) -> web.StreamResponse:
+        """Hand a request to `spec`'s front, saying who it is from. The
+        front is another process: one that is away is a 502, not a load."""
+        url = f"http://127.0.0.1:{spec.front_port}/{request.match_info.get('path', '')}"
+        if request.query_string:
+            url += f"?{request.query_string}"
+        who = {FOR_UID: name_uid(self.caller(request))}
+        assert self._client_session is not None
+        try:
+            if request.headers.get("Upgrade", "").lower() == "websocket":
+                return await self._front_socket(request, url, who)
+            headers = {
+                k: v for k, v in request.headers.items()
+                if k.lower() not in self._PROXY_DROP and k.lower() != FOR_UID.lower()
+            }
+            body = await request.read()
+            upstream = await self._client_session.request(
+                request.method, url, headers={**headers, **who}, data=body or None,
+                allow_redirects=False,
+            )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            log.warning("%s: its front (127.0.0.1:%d) is not answering: %s",
+                        spec.tag, spec.front_port, exc)
+            return web.json_response(
+                {"error": f"the front of {spec.tag} (127.0.0.1:{spec.front_port}) "
+                          f"is not answering"},
+                status=502, headers={"Retry-After": "5"},
+            )
+        async with upstream:
+            out_headers = {
+                k: v for k, v in upstream.headers.items()
+                if k.lower() not in self._PROXY_DROP
+            }
+            resp = web.StreamResponse(status=upstream.status, headers=out_headers)
+            await resp.prepare(request)
+            try:
+                async for chunk in upstream.content.iter_any():
+                    await resp.write(chunk)
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                pass  # the front went away mid-answer; the client sees it cut short
+            await resp.write_eof()
+            return resp
+
+    async def _front_socket(self, request: web.Request, url: str,
+                            who: Dict[str, str]) -> web.StreamResponse:
+        """A websocket to a front, carried both ways until either end closes."""
+        assert self._client_session is not None
+        try:
+            upstream = await self._client_session.ws_connect(url, headers=who, heartbeat=30)
+        except aiohttp.WSServerHandshakeError as exc:
+            # The front answered, and not with a socket: its status stands.
+            return web.json_response({"error": exc.message}, status=exc.status)
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+
+        async def pump(src, dst) -> None:
+            async for msg in src:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    await dst.send_str(msg.data)
+                elif msg.type == aiohttp.WSMsgType.BINARY:
+                    await dst.send_bytes(msg.data)
+                else:
+                    break
+
+        tasks = [asyncio.create_task(pump(upstream, ws)), asyncio.create_task(pump(ws, upstream))]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await upstream.close()
+            if not ws.closed:
+                await ws.close()
+        return ws
 
     # ---- helpers -------------------------------------------------------------
 
@@ -1303,10 +1492,9 @@ def make_app(
     broker: Optional[Broker] = None,
     scheduler: Optional[Scheduler] = None,
     identity: Optional[PeerUids] = None,
-    serve_fronts: bool = True,
 ) -> web.Application:
     app = web.Application(client_max_size=64 * 1024 * 1024)
-    r = Router(registry, arbiter, broker, scheduler, identity, serve_fronts)
+    r = Router(registry, arbiter, broker, scheduler, identity)
     # Reachable from the app so a test can look at the state feed's watchers
     # without going through a socket to ask.
     app[ROUTER] = r
@@ -1334,6 +1522,8 @@ def make_app(
     app.router.add_get("/gpu/jobs", r.job_list)
     app.router.add_get("/gpu/jobs/{job_id}", r.job_get)
     app.router.add_delete("/gpu/jobs/{job_id}", r.job_cancel)
+    app.router.add_get("/gpu/fronts", r.front_list)
+    app.router.add_get("/gpu/fronts/{tag}", r.front_get)
     app.router.add_post("/api/show", r.show)
     app.router.add_post("/api/chat", r.chat)
     app.router.add_post("/api/generate", r.generate)
