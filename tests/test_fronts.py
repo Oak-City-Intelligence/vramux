@@ -442,3 +442,46 @@ async def test_a_front_that_cannot_reach_the_stack_is_a_lost_stack_not_a_failed_
     r.front.unreached = False
     await until(lambda: job.state == DONE, timeout=5)
     assert r.fake.prompts == [GRAPH]
+
+
+async def test_a_front_that_restarts_mid_render_does_not_cost_the_render(rig, monkeypatch, caplog):
+    monkeypatch.setattr(sched_mod, "_FRONT_POLL", 0.02)
+    monkeypatch.setattr(sched_mod, "_FRONT_PATIENCE", 5.0)
+    r = await rig()
+    caplog.set_level(logging.INFO, logger="vramux.scheduler")
+    r.fake.gate = asyncio.Event()
+    job = r.store.submit(STACK, [GRAPH])
+    flip_now(r, monkeypatch)
+    await until(lambda: r.fake.prompts)
+    # The front goes away under a prompt the stack is still running...
+    await r.runner.cleanup()
+    await until(lambda: "its front went away mid-render" in caplog.text)
+    assert r.sch.mode == RENDER and STACK in {x.tag for x in r.arbiter.residents}
+    # ...and is back: a new process, which has to be told nothing.
+    r.front = MinimalFront()
+    await rig.listen(r)
+    await until(lambda: "its front is back" in caplog.text)
+    r.fake.gate.set()
+    await render_over(r)
+    assert job.state == DONE and job.workflows[0].attempts == 1
+    assert r.fake.prompts == [GRAPH], "rendered once"
+    assert "lost the stack" not in caplog.text
+    assert r.arbiter.events.count(f"start:{STACK}") == 1
+
+
+async def test_a_front_that_stays_away_mid_render_is_a_lost_stack(rig, monkeypatch, caplog):
+    monkeypatch.setattr(sched_mod, "_FRONT_POLL", 0.02)
+    monkeypatch.setattr(sched_mod, "_FRONT_PATIENCE", 0.2)
+    r = await rig()
+    caplog.set_level(logging.INFO, logger="vramux.scheduler")
+    r.fake.gate = asyncio.Event()
+    job = r.store.submit(STACK, [GRAPH])
+    flip_now(r, monkeypatch)
+    await until(lambda: r.fake.prompts)
+    await r.runner.cleanup()
+    await until(lambda: "lost the stack" in caplog.text, timeout=5)
+    await until(lambda: f"stop:{STACK}" in r.arbiter.events)
+    assert job.state == RUNNING and job.workflows[0].error is None, \
+        "settled on the next render, from its prompt id"
+    assert r.arbiter.events.count(f"start:{STACK}") == 1, "and no flip while it is away"
+    r.fake.gate.set()

@@ -97,9 +97,10 @@ systemctl --user daemon-reload
 systemctl --user enable --now vramux-front
 ```
 
-The unit is tied to vramux's: it starts after it and restarts with it. It
-can also be restarted alone, which touches nothing on the card: no model is
-unloaded and no stack is stopped for it.
+The unit is tied to vramux's: it starts with it, after it, and restarts with
+it. It can also be restarted alone, which touches nothing on the card: no
+model is unloaded and no stack is stopped for it, and a render in progress
+waits for it (for up to 20 s) and goes on.
 
 | variable | default | what it sets |
 |---|---|---|

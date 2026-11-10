@@ -254,6 +254,7 @@ async def rig(tmp_path, monkeypatch):
         r.fronts = Fronts(Core(r.main.base), r.standin)
         r.front = Client(f"http://127.0.0.1:{r.port}", r.caller)
         opened.extend([r.front, r.main, r.fronts, server])
+        r.opened = opened
         if front:
             await r.fronts.sync()
         await r.arbiter.acquire(spec(LLM))
@@ -1099,3 +1100,29 @@ async def test_a_name_from_anybody_but_the_fronts_own_user_is_not_believed(rig):
     # From the front's own user, the same name is who the request is from.
     r.caller.uid = 4242
     assert (await r.front.get("/queue")).status == 200
+
+
+async def test_the_front_restarted_mid_render_loses_neither_the_render_nor_its_outputs(
+        rig, monkeypatch, tmp_path):
+    monkeypatch.setattr(sched_mod, "_FRONT_POLL", 0.02)
+    r = await rig()
+    r.fake.gate = asyncio.Event()
+    pid = (await (await r.front.post("/prompt", json={"prompt": GRAPH})).json())["prompt_id"]
+    flip_now(r, monkeypatch)
+    await until(lambda: r.fake.bodies)
+    # The process is replaced while the stack renders: what it knew of this
+    # render is gone, what it kept is on disk, and vramux tells it the rest.
+    await r.fronts.close()
+    r.standin = StandIn(tmp_path / "standin")
+    r.fronts = Fronts(Core(r.main.base), r.standin)
+    r.opened.insert(0, r.fronts)
+    await r.fronts.sync()
+    r.fake.gate.set()
+    await stopped_after_render(r)
+    [job] = r.store.all()
+    assert job.state == DONE and job.workflows[0].attempts == 1
+    assert len(r.fake.bodies) == 1, "not rendered twice"
+    assert r.arbiter.events.count(f"start:{STACK}") == 1
+    entry = (await (await r.front.get(f"/history/{pid}")).json())[pid]
+    assert entry["status"]["status_str"] == "success"
+    assert (await r.front.get(f"/view?filename={pid}.png&type=output")).status == 200

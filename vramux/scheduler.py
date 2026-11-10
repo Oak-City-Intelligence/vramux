@@ -131,6 +131,12 @@ _FRONT_PROBE = 5.0
 _FRONT_RETRY = 5.0
 FRONT_STOP_WAIT = 6.0
 
+# How long a render waits for a front that went away under it, and how often
+# it looks. A front restarts in moments and loses nothing by it; the render
+# behind it should not be thrown away and run again for that.
+_FRONT_PATIENCE = 20.0
+_FRONT_POLL = 0.5
+
 
 def front_stack_url(spec: ModelSpec) -> str:
     return f"http://127.0.0.1:{spec.front_port}{FRONT_STACK}"
@@ -217,8 +223,10 @@ class Scheduler:
         # Wall time the render in progress began, None in llm mode. A front
         # tells one render of its stack from the next by it.
         self.render_since: Optional[float] = None
-        # What every request of this render to a fronted stack carries.
+        # What every request of this render to a fronted stack carries, and
+        # the entry whose front they go through.
         self._via: Dict[str, str] = {}
+        self._through: Optional[ModelSpec] = None
         self._front_away_logged = False
         self.window: Optional[Dict[str, Any]] = None
         self._wake = asyncio.Event()
@@ -299,9 +307,10 @@ class Scheduler:
         for a fronted entry its front, told where the stack is."""
         upstream = self.arbiter.upstream_for(spec.tag)
         if spec.front_port is None:
-            self._via = {}
+            self._via, self._through = {}, None
             return upstream
         self._via = {UPSTREAM_HEADER: upstream, SINCE_HEADER: repr(self.render_since)}
+        self._through = spec
         return front_stack_url(spec)
 
     async def _front_answers(self, spec: ModelSpec) -> bool:
@@ -316,6 +325,22 @@ class Scheduler:
                 return resp.status == 200
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return False
+
+    async def _front_returns(self) -> bool:
+        """A request of this render found no front to connect to. Wait for
+        it, a bounded time; True once it answers again."""
+        spec = self._through
+        if spec is None:
+            return False
+        log.warning("%s: its front went away mid-render; waiting up to %.0fs for it",
+                    spec.tag, _FRONT_PATIENCE)
+        deadline = time.monotonic() + _FRONT_PATIENCE
+        while time.monotonic() < deadline:
+            await asyncio.sleep(_FRONT_POLL)
+            if await self._front_answers(spec):
+                log.info("%s: its front is back; the render goes on", spec.tag)
+                return True
+        return False
 
     async def _front_stopping(self, spec: ModelSpec) -> None:
         """Tell a front its stack is about to stop and wait, a bounded time,
@@ -505,7 +530,7 @@ class Scheduler:
             self.arbiter.release_render()
             self.mode, self.render_model = LLM, None
             self.render_since = None
-            self._via = {}
+            self._via, self._through = {}, None
             log.info("render over on %s (%s); %d request(s) were parked",
                      spec.tag, reason, parked)
             self._watch = asyncio.create_task(self._time_to_llm(spec.tag, released, parked))
@@ -831,13 +856,24 @@ class Scheduler:
 
     async def _get_json(self, url: str) -> Any:
         assert self._session is not None
-        try:
-            async with self._session.get(url, headers=self._via) as resp:
-                if resp.status != 200:
-                    raise _Lost(f"GET {url} answered {resp.status}")
-                return await resp.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-            raise _Lost(f"GET {url} failed: {exc}") from None
+        waited = False
+        while True:
+            try:
+                async with self._session.get(url, headers=self._via) as resp:
+                    if resp.status != 200:
+                        raise _Lost(f"GET {url} answered {resp.status}")
+                    return await resp.json(content_type=None)
+            except asyncio.TimeoutError as exc:
+                raise _Lost(f"GET {url} failed: {exc}") from None
+            except aiohttp.ClientConnectionError as exc:
+                # Through a front, a connection that is refused or dropped
+                # is the front going away, not the stack: a stack that does
+                # not answer is the front's 502. Wait for it once.
+                if waited or not await self._front_returns():
+                    raise _Lost(f"GET {url} failed: {exc}") from None
+                waited = True
+            except (aiohttp.ClientError, ValueError) as exc:
+                raise _Lost(f"GET {url} failed: {exc}") from None
 
     async def _locate(self, base: str, prompt_id: str):
         """A prompt's history entry (dict), "queued", or "absent"."""

@@ -180,8 +180,10 @@ not defended.
     result come out. vramux asks the front whether it is there before it
     moves the card for the stack, and while it is not, the card stays where
     it is and the jobs stay queued; it tells the front before the stack is
-    stopped, and waits a few seconds for it. Each finished prompt's history
-    entry is kept with its job, as the front handed it back
+    stopped, and waits a few seconds for it. A front that goes away during a
+    render is waited for (20 s): restarting one does not cost the render.
+    Each finished prompt's history entry is kept with its job, as the front
+    handed it back
   - `GET /gpu/fronts` lists the fronted entries a caller may see: `model`,
     `port`, whether the entry is `private`, and `upstream` and `since`, which
     say where the stack answers and when its render began while one has it
