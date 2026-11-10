@@ -6,8 +6,8 @@
 #     > ~/.config/systemd/user/vramux-front.service
 #   systemctl --user daemon-reload && systemctl --user enable --now vramux-front
 #
-# It must run as the user vramux runs as: vramux takes its word for which
-# local user each request is from, and takes it from nobody else.
+# It must run as the user vramux runs as: the two reach each other on socket
+# files only that user can open, which is how each knows it is the other.
 
 [Unit]
 Description=vramux-front — a workflow server's API on its front port, stack up or down
@@ -21,8 +21,8 @@ Type=simple
 WorkingDirectory=%CHECKOUT%/adapters/workflow-front
 Environment=PYTHONUNBUFFERED=1
 
-# Where vramux listens. The same two settings its own unit carries.
-Environment=VRAMUX_HOST=127.0.0.1
+# Which vramux: the one that serves this port. The same setting its own
+# unit carries.
 Environment=VRAMUX_PORT=11434
 
 # Snapshots, held uploads and copies of outputs. Defaults to vramux/standin

@@ -11,9 +11,9 @@ speaks the workflow server's ordinary HTTP API there, whether the stack is
 running or not.
 
 It is a separate program from vramux. It shares no code with it, and knows
-it by its address alone: every question about the card, the queue or who may
-be answered is asked over vramux's public routes. vramux, for its part, knows
-only that the entry has a front (`front_port:` in `models.yml`).
+it only as a socket file to ask: every question about the card, the queue or
+who may be answered goes over vramux's public routes. vramux, for its part,
+knows only that the entry has a front (`front_port:` in `models.yml`).
 
 ## What a client sees
 
@@ -66,13 +66,14 @@ agent.
 
 ## Running it
 
-It needs Python 3.10+ and `aiohttp`, the address of a running vramux, and to
-run as the same user vramux does.
+It needs Python 3.10+ and `aiohttp`, a running vramux, and to run as the
+same user vramux does.
 
 ```bash
 cd adapters/workflow-front
-python3 -m workflow_front                       # vramux at 127.0.0.1:11434
-python3 -m workflow_front --vramux http://127.0.0.1:11434
+python3 -m workflow_front                  # the vramux that serves port 11434
+VRAMUX_PORT=12000 python3 -m workflow_front
+python3 -m workflow_front --socket /run/user/1000/vramux/vramux-11434.sock
 ```
 
 It asks vramux which entries have a front (`GET /gpu/fronts`), opens each
@@ -104,7 +105,8 @@ waits for it (for up to 20 s) and goes on.
 
 | variable | default | what it sets |
 |---|---|---|
-| `VRAMUX_HOST`, `VRAMUX_PORT` | `127.0.0.1`, `11434` | where vramux is, when `--vramux` is not given |
+| `VRAMUX_PORT` | `11434` | which vramux, when `--socket` is not given: the one serving this port |
+| `VRAMUX_RUN_DIR` | `vramux` in `$XDG_RUNTIME_DIR`, else `vramux/run` in the XDG state dir | the socket files; the same directory vramux is told |
 | `VRAMUX_STANDIN_DIR` | `vramux/standin` in the XDG state dir | snapshots, held uploads and output copies |
 | `VRAMUX_LOG_LEVEL` | `INFO` | log level |
 
@@ -113,38 +115,48 @@ entry with `snapshot.json`, `uploads/` and `outputs/<job id>/`. A job's
 copies are dropped when vramux forgets the job. The stack's own directories
 are never read.
 
-## Private entries
+## Who is who
 
 Who may reach an entry is vramux's to decide, from its `allow_uids`. The
-front accepts its clients on its own socket, so it is the one process that
+front accepts its clients on its own port, so it is the one process that
 can see who they are: it reads each caller's uid from the kernel's socket
-table (`/proc/net/tcp` and `tcp6`) and names it to vramux on every call it
-makes for them (`X-Vramux-For-Uid`). vramux takes that from a process
-running as its own user and from nobody else, which is why the two run as
-the same user. A caller vramux refuses is answered here exactly as vramux
-answers a name that does not exist. An entry everybody may reach is never
-looked up.
+table (`/proc/net/tcp` and `tcp6`) and names it to vramux with every call
+it makes for them (`X-Vramux-For-Uid`). A caller vramux refuses is answered
+here exactly as vramux answers a name that does not exist. An entry
+everybody may reach is never looked up.
+
+The front and vramux each have to know it is the other they are talking
+to, and a port on loopback cannot tell them: anybody may connect to one,
+and anybody may listen on one that is free, as a front's is whenever it
+restarts. So they do not meet on a port. Each listens on a socket file in
+`vramux/` under `$XDG_RUNTIME_DIR`, a directory only their user can enter:
+`vramux-PORT.sock` is vramux, and `front-PORT.sock` the front of the entry
+with that `front_port`. What arrives on one came from that user, and what
+is sent to one reaches that user. That is the only place a name is
+believed, and why the two run as the same user. On the front's port a
+caller is the owner of its socket, whatever it sends.
 
 The stack's own port must be guarded separately, as vramux's README says:
 identity is checked at vramux and at the front, not at the stack.
 
 ## How it talks to vramux
 
-The front calls these routes of vramux and no others (`core.py`):
+The front calls these routes of vramux and no others (`core.py`), on
+vramux's socket file:
 
 | route | for |
 |---|---|
-| `GET /gpu/fronts` | the entries to front, their ports, and the ids of the jobs vramux still keeps for each |
+| `GET /gpu/fronts` | the entries to front and their ports, and the id of every job vramux still keeps |
 | `GET /gpu/fronts/{tag}` | one entry as a caller may see it: whether they may be answered, and where the stack is while a render has it up |
-| `GET /gpu/jobs?model=TAG&prompts=1` | the entry's jobs, which `queue` and `history` are drawn from |
+| `GET /gpu/jobs?model=TAG` | the entry's jobs, which `queue` and `history` are drawn from; narrowed with `open=1`, `prompt_id=ID` or `ids=1`, so a poll asks for no more than its answer needs |
 | `POST /gpu/jobs` with `prompts` | queue a submit body; the answer carries its prompt id and queue number |
 | `DELETE /gpu/jobs/{id}?workflow=N[&withdrawn=1]` | cancel a prompt that has not started, or mark one its client deleted from the stack's queue |
 
-vramux calls the front in two ways. It hands `/m/{tag}/...` of its own port
-on to the front port, naming the caller, so that route answers as the front
-does. And its scheduler reaches the stack *through* the front, at
-`/vramux/stack` on the front port, which only a process running as the
-front's own user is answered on:
+vramux calls the front in two ways, both on the front's socket file. It
+hands `/m/{tag}/...` of its own port on, naming the caller, so that route
+answers as the front's port does. And its scheduler reaches the stack
+*through* the front, at `/vramux/stack`, which is answered only there and
+only to a request that names nobody:
 
 - `GET /vramux/stack` asks whether the front is there. vramux asks before it
   moves the card for the stack, and leaves the card where it is until the

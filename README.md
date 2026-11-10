@@ -102,12 +102,13 @@ not defended.
   found — the table unreadable, a client in another network namespace — is
   refused. Root is not implied: list 0 if root should get in. A forwarder
   running as root (docker-proxy, socat, `ssh -L`) owns the socket vramux
-  sees, so whoever connects through one is attributed to root. One caller
-  may speak for another: a process running as the user vramux itself runs
-  as, which names the user it forwards for in `X-Vramux-For-Uid` (a uid;
-  anything else names nobody, who is refused). That is how a front tells
-  vramux who its clients are, and it is read only while some entry has a
-  `front_port`; from any other user the header is ignored. With
+  sees, so whoever connects through one is attributed to root. One kind of
+  caller is told apart another way: a front, which accepts its clients on
+  its own port and so is the only process that can see who they are. It
+  reaches vramux on vramux's socket file (below), not on the port, and
+  names each client there in `X-Vramux-For-Uid` (a uid; anything else names
+  nobody, who is refused). On the port that header means nothing, whoever
+  sends it. With
   `allow_uids` set a private entry may take `jobs:` and a `front_port`, and
   `/m/` answers the listed users. `private: true` without it keeps the old
   meaning. An entry without `allow_uids` is never checked, and no request
@@ -144,9 +145,12 @@ not defended.
   submits whole submit bodies, each as the workflow server's own `/prompt`
   takes one: the graph under `prompt`, and beside it whatever should reach
   the stack with it (`client_id`, `extra_data`, a `prompt_id` of the
-  submitter's choosing, minted when it gives none and refused with 409
-  while a job on the same model still answers to it). The answer then
-  lists each one's `prompt_id` and queue `number`.
+  submitter's choosing: a plain token of letters, digits, dots, dashes and
+  underscores, minted when it gives none and refused with 409 while a job
+  on the same model still answers to it). The answer then lists each one's
+  `prompt_id` and queue `number`. The listing narrows further with
+  `?open=1` (jobs with work left), `?prompt_id=ID` (the job holding that
+  prompt) and `?ids=1` (ids only)
   `POST /gpu/jobs/window {model, jobs: N | minutes: T}` holds render mode for
   somebody at the stack's own UI until N prompts complete or its queue sits
   empty T minutes; `DELETE /gpu/jobs/window` ends it. A window by N also
@@ -172,25 +176,35 @@ not defended.
     render batch costs one swap out and one back and the language models
     parked behind it find an empty card. While nobody is parked, a prompt
     submitted during a render runs in it
-  - `/m/{tag}/...` is handed to the front, with the caller named, so it
-    answers as the front port does
+  - vramux and the front reach each other on socket files, never on a
+    port: `vramux-PORT.sock` and `front-P.sock` in `vramux/` under
+    `$XDG_RUNTIME_DIR` (or `VRAMUX_RUN_DIR`), a directory only their user
+    can enter. A port on loopback says nothing about who listens on it — a
+    front that is down for a restart leaves its port to the first local
+    user who binds it — so nothing meant for the front is ever sent to one,
+    and nothing a front may say is believed on one. vramux serves its whole
+    API on its file as on its port
+  - `/m/{tag}/...` is handed to the front, on the front's file, with the
+    caller named, so it answers as the front port does
   - the scheduler reaches the stack through the front (`/vramux/stack` on the
-    front port, each request naming the stack's address and the render it
+    front's file, each request naming the stack's address and the render it
     belongs to), which is how a front sees every prompt go in and every
     result come out. vramux asks the front whether it is there before it
     moves the card for the stack, and while it is not, the card stays where
-    it is and the jobs stay queued; it tells the front before the stack is
-    stopped, and waits a few seconds for it. A front that goes away during a
-    render is waited for (20 s): restarting one does not cost the render.
-    Each finished prompt's history entry is kept with its job, as the front
-    handed it back
+    it is and that entry's jobs stay queued (another model's still run; a
+    render window on the entry is refused); it tells the front before the
+    stack is stopped, and waits a few seconds for it. A front that goes away
+    during a render is waited for (20 s): restarting one does not cost the
+    render. Each finished prompt's history entry is kept with its job, as
+    the front handed it back
   - `GET /gpu/fronts` lists the fronted entries a caller may see: `model`,
     `port`, whether the entry is `private`, and `upstream` and `since`, which
     say where the stack answers and when its render began while one has it
-    up (both null while it is stopped). The user vramux runs as is shown
-    every entry, each with the ids of the jobs still kept for it.
-    `GET /gpu/fronts/{tag}` shows one, or answers a caller the entry is not
-    for exactly as it answers a missing name
+    up (both null while it is stopped). Asked on vramux's socket file by a
+    front speaking for itself, it lists every entry, and with them the id
+    of every job vramux still keeps, so a front can drop what it kept
+    beside one that is gone. `GET /gpu/fronts/{tag}` shows one, or answers
+    a caller the entry is not for exactly as it answers a missing name
   `restore_after` and `lend_after` are refused beside `front_port` — both
   exist to keep or bring back a stack that is now stopped on purpose. In
   practice the front takes the stack's old port, and the stack's own `port:`
@@ -263,6 +277,7 @@ documents both backend kinds.
 | `VRAMUX_SAMPLE_INTERVAL` | `300` | seconds between usage-history samples; clamped up to the 5 s lease sweep it rides on |
 | `VRAMUX_EVENT_INTERVAL` | `1` | seconds between readings while a console is watching; nothing is read when none is |
 | `VRAMUX_JOBS_FILE` | `vramux/jobs.json` in the XDG state dir | where queued and recent render jobs are kept |
+| `VRAMUX_RUN_DIR` | `vramux` in `$XDG_RUNTIME_DIR`, else `vramux/run` in the XDG state dir | the socket files vramux and a front reach each other on; kept mode 0700 |
 | `VRAMUX_EVENT_KEEPALIVE` | `15` | seconds of an unchanged card before the event stream sends a comment line |
 
 The older `MYLLAMA_*` names still work, warning once each.
@@ -495,6 +510,7 @@ vramux/
   jobs.py         render jobs: the store, persisted on every change
   scheduler.py    the card's two tenants, language models and renders
   peers.py        a loopback caller's uid, from the kernel's socket tables
+  private.py      the socket files vramux and a front reach each other on
 tests/            GPU-less; no card, no llama.cpp, no docker required
 adapters/
   workflow-front/ a separate program: a workflow server's own API on its

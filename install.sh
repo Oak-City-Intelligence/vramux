@@ -194,8 +194,8 @@ if [ "$WITH_FRONT" -eq 1 ]; then
   say ""
   say "  systemctl --user enable --now vramux-front"
   say ""
-  say "It runs as you, like the router, and must: the router takes its word for"
-  say "which local user each request is from."
+  say "It runs as you, like the router, and must: the two reach each other on"
+  say "socket files only their user can open."
 fi
 
 say ""

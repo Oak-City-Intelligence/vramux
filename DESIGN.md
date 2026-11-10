@@ -490,8 +490,17 @@ is the id the stack runs it under. The scheduler reaches a fronted stack
 prompt done and can keep it; vramux asks the front whether it is there before
 the card moves, and tells it before the stack stops. And a front may say
 which local user it is acting for, because only the process that accepted a
-connection can see who made it; vramux believes that from its own user and
-from nobody else, so who may reach an entry is still decided in one place.
+connection can see who made it, so who may reach an entry is still decided
+in one place.
+
+That last one, and everything vramux sends a front, needs each side to know
+who the other is, and a port on loopback cannot tell them: anybody may
+connect to one, and anybody may listen on one that is free, which a front's
+is every time it restarts. So the two do not meet on a port. Each listens on
+a socket file in a directory only their user can enter, where what arrives
+came from that user and what is sent reaches that user by the filesystem's
+word alone. On a port a caller is the owner of its socket and no header is
+believed, from anybody.
 
 The test of the line is that either side can change without the other
 noticing: a new route in the stack's API is the front's business alone, and a
