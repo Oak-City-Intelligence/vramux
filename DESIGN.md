@@ -477,7 +477,9 @@ exists). The line between the two is drawn by what each must know:
 
 - **vramux knows when.** Which tenant holds the card, what is queued for the
   other, when to flip and when to flip back, and that a stack with a front
-  runs only for queued work. None of that depends on what the stack is.
+  runs only for queued work. Of the stack itself it knows only what running
+  a job takes: for `jobs: comfy`, how to submit a prompt and read its
+  history and the queue.
 - **the front knows what.** What the stack's API answers while it is stopped,
   what a client may send it, what to keep of what it renders.
 
