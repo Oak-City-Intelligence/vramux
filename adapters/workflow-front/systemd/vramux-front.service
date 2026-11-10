@@ -1,0 +1,38 @@
+# The front of a workflow server that vramux runs only for queued work.
+# A user unit, beside vramux's own. Install with:
+#
+#   mkdir -p ~/.config/systemd/user
+#   sed "s|%CHECKOUT%|$PWD|" adapters/workflow-front/systemd/vramux-front.service \
+#     > ~/.config/systemd/user/vramux-front.service
+#   systemctl --user daemon-reload && systemctl --user enable --now vramux-front
+#
+# It must run as the user vramux runs as: vramux takes its word for which
+# local user each request is from, and takes it from nobody else.
+
+[Unit]
+Description=vramux-front — a workflow server's API on its front port, stack up or down
+# Started with vramux, after it, and stopped and restarted with it.
+# Restarting this unit alone touches nothing on the card.
+After=vramux.service
+PartOf=vramux.service
+
+[Service]
+Type=simple
+WorkingDirectory=%CHECKOUT%/adapters/workflow-front
+Environment=PYTHONUNBUFFERED=1
+
+# Where vramux listens. The same two settings its own unit carries.
+Environment=VRAMUX_HOST=127.0.0.1
+Environment=VRAMUX_PORT=11434
+
+# Snapshots, held uploads and copies of outputs. Defaults to vramux/standin
+# under the XDG state dir.
+#Environment=VRAMUX_STANDIN_DIR=%h/.local/state/vramux/standin
+
+ExecStart=/usr/bin/python3 -m workflow_front
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target vramux.service

@@ -10,11 +10,16 @@
 #
 #   ./install.sh                        # the client shim, into ~/.local/bin
 #   ./install.sh --service              # the shim, plus the systemd user unit
+#   ./install.sh --front                # the unit of the workflow-server front
 #   ./install.sh --uninstall            # remove the shim
 #   ./install.sh --uninstall --service  # remove the unit too, stopping the router
+#   ./install.sh --uninstall --front    # remove the front's unit, stopping it
 #
 # Removing the unit is opt-in because it stops a router other things on the
 # machine are talking to, and a plain `--uninstall` should not.
+#
+# The front (adapters/workflow-front) is a separate program with a unit of its
+# own: wanted only where a `models.yml` entry has a `front_port`.
 #
 # Overrides:
 #   VRAMUX_BIN_DIR   where the shim goes          (default ~/.local/bin)
@@ -29,15 +34,18 @@ BIN_DIR="${VRAMUX_BIN_DIR:-$HOME/.local/bin}"
 SHIM="$BIN_DIR/vramux"
 UNIT_DIR="${VRAMUX_UNIT_DIR:-$HOME/.config/systemd/user}"
 UNIT="$UNIT_DIR/vramux.service"
+FRONT_UNIT="$UNIT_DIR/vramux-front.service"
 
 WITH_SERVICE=0
+WITH_FRONT=0
 UNINSTALL=0
 
 for arg in "$@"; do
   case "$arg" in
     --service)   WITH_SERVICE=1 ;;
+    --front)     WITH_FRONT=1 ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help)   sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's|^# \{0,1\}||'; exit 0 ;;
+    -h|--help)   sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's|^# \{0,1\}||'; exit 0 ;;
     *)           echo "install.sh: unknown argument '$arg'" >&2; exit 2 ;;
   esac
 done
@@ -71,6 +79,20 @@ if [ "$UNINSTALL" -eq 1 ]; then
     say "removed $UNIT"
   else
     say "no unit at $UNIT"
+  fi
+
+  if [ "$WITH_FRONT" -eq 1 ]; then
+    if [ -e "$FRONT_UNIT" ]; then
+      say "stopping and removing the front's service"
+      systemctl --user disable --now vramux-front.service >/dev/null 2>&1 || true
+      rm -f "$FRONT_UNIT"
+      systemctl --user daemon-reload || true
+      say "removed $FRONT_UNIT"
+    else
+      say "no unit at $FRONT_UNIT"
+    fi
+  elif [ -e "$FRONT_UNIT" ]; then
+    say "left $FRONT_UNIT alone — pass --front as well to remove it"
   fi
 
   say "the checkout, ~/.cache/vramux and models.yml were left alone"
@@ -154,6 +176,26 @@ if [ "$WITH_SERVICE" -eq 1 ]; then
   say ""
   say "It binds 127.0.0.1 and has no authentication. Read SECURITY.md before"
   say "changing either."
+fi
+
+# --- the front's service -----------------------------------------------------
+
+if [ "$WITH_FRONT" -eq 1 ]; then
+  command -v systemctl >/dev/null 2>&1 || die "--front needs systemd"
+  [ -f "$CHECKOUT/adapters/workflow-front/workflow_front/__main__.py" ] \
+    || die "no front in this checkout (adapters/workflow-front)"
+
+  mkdir -p "$UNIT_DIR"
+  sed -e "s|%CHECKOUT%|$CHECKOUT|" \
+      -e "s|^ExecStart=.*|ExecStart=$PYTHON -m workflow_front|" \
+      "$CHECKOUT/adapters/workflow-front/systemd/vramux-front.service" > "$FRONT_UNIT"
+  systemctl --user daemon-reload
+  say "installed $FRONT_UNIT"
+  say ""
+  say "  systemctl --user enable --now vramux-front"
+  say ""
+  say "It runs as you, like the router, and must: the router takes its word for"
+  say "which local user each request is from."
 fi
 
 say ""

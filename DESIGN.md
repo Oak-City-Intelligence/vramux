@@ -461,6 +461,40 @@ Two entry points: `vramux serve` (broker + serving) and `vramux` (the client
 CLI). The broker can run without the serving layer; the serving layer cannot run
 without the broker.
 
+### 8.1 What stays out: a front is another program
+
+Serving a chat model means speaking a wire format everybody already speaks. A
+backend whose clients poll it while it is stopped needs more than that:
+something has to answer in its place, in its own API, with its own error
+shapes, and keep what its clients will ask for once it is gone. That is
+knowledge of one product, it grows with every quirk of that product, and it
+was once in this package, where for a while it was a quarter of the code.
+
+It is now a *front*: a separate program on the entry's `front_port` that
+imports nothing from here and learns everything it knows about the card over
+the same HTTP routes any client has (`adapters/workflow-front` is the one that
+exists). The line between the two is drawn by what each must know:
+
+- **vramux knows when.** Which tenant holds the card, what is queued for the
+  other, when to flip and when to flip back, and that a stack with a front
+  runs only for queued work. None of that depends on what the stack is.
+- **the front knows what.** What the stack's API answers while it is stopped,
+  what a client may send it, what to keep of what it renders.
+
+Three things cross the line, and each is stated without naming a product. A
+job may be submitted as a whole submit body, so that an id handed to a client
+is the id the stack runs it under. The scheduler reaches a fronted stack
+*through* its front, so the front sees each result before vramux calls the
+prompt done and can keep it; vramux asks the front whether it is there before
+the card moves, and tells it before the stack stops. And a front may say
+which local user it is acting for, because only the process that accepted a
+connection can see who made it; vramux believes that from its own user and
+from nobody else, so who may reach an entry is still decided in one place.
+
+The test of the line is that either side can change without the other
+noticing: a new route in the stack's API is the front's business alone, and a
+new scheduling trigger is vramux's.
+
 ## 9. Migration
 
 Existing consumers, in dependency order:

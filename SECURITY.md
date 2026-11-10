@@ -58,6 +58,17 @@ discussion; they will not be treated as vulnerabilities.
 - **Backends are not sandboxed.** They run as you, with your environment, and
   vramux's job is starting and stopping them rather than confining them.
 
+- **The user vramux runs as can speak for any other.** A caller running as
+  that user may name the local user a request is for (`X-Vramux-For-Uid`),
+  and is believed: it is how a front, which accepts its clients on its own
+  socket, tells vramux who they are, and it is what `allow_uids` is then
+  checked against. That user already owns every file vramux keeps, the job
+  file with every tenant's prompts among them, so the header grants it
+  nothing it lacked; from any other user it is ignored, and it is read only
+  while some entry has a `front_port`. It does mean a forwarder running as
+  vramux's own user (`socat`, `ssh -L`, a reverse proxy) hands whoever
+  connects through it that standing. Run forwarders as another user.
+
 - **`/gpu/console` is a page on an unauthenticated port.** It is read-only —
   it renders `/gpu/events` and calls nothing that changes state — and it is
   served from a file in the checkout with no assets fetched from anywhere. It
@@ -79,6 +90,11 @@ discussion; they will not be treated as vulnerabilities.
   walking the process tree. A way to make it attribute somebody else's memory to
   your lease — and so be granted memory that is not free — is a bug: it turns
   into an out-of-memory kill of an innocent process.
+
+- **Who is who.** An entry with `allow_uids` answers the users it lists and
+  nobody else, on vramux's port and on its front's. A way for a user who is
+  not listed, and does not run as vramux's own user, to be answered as one
+  who is — on any route, or by getting a name believed — is a bug.
 
 - **Denial of the router itself.** A request that wedges the event loop, or
   that makes the arbiter hold its lock forever, affects every consumer on the

@@ -1,7 +1,15 @@
 # Spec: agents hand the card to a workflow server without knowing it
 
 Status: APPROVED 2026-10-08: option A, peer-uid identity, the front takes the
-stack's old port and the stack moves to an unpublished one. Building.
+stack's old port and the stack moves to an unpublished one. Built.
+
+Where it lives: the stand-in was first built inside the vramux package and has
+since moved out, unchanged for its clients, into a program of its own
+(`adapters/workflow-front`). Read "vramux serves" below as "the front
+serves": the addresses, the answers and the proof are as written, the job
+scheduler underneath is still vramux's, and who may reach a private entry is
+still decided by vramux, to which the front names each caller.
+`DESIGN.md` §8.1 says where the line between the two runs and why.
 
 ## Problem
 

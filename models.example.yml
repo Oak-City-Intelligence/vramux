@@ -144,19 +144,21 @@ models:
   #  idle_timeout: 0
   #  family: imagestack
 
-  # The same stack, fronted. vramux listens on `front_port` and stands in for
-  # the server there: proxied while the scheduler runs it, answered from
-  # snapshots, the job store and its own copies of outputs while it is
-  # stopped, and every POST /prompt a render job. Polling it never moves the
-  # card, and the stack is stopped after every render. Give the front the
-  # port clients already use and move the stack's own `port` to one nothing
-  # else uses.
+  # The same stack, fronted. A front is a separate program
+  # (adapters/workflow-front, its own unit) that listens on `front_port` and
+  # answers there with the server's own API: forwarded while the scheduler
+  # runs the stack, answered from snapshots, vramux's jobs and its own copies
+  # of outputs while it is stopped, and every POST /prompt a render job.
+  # Polling it never moves the card, and the stack is stopped after every
+  # render. Give the front the port clients already use and move the stack's
+  # own `port` to one nothing else uses. With no front running, the jobs
+  # stay queued and the card stays where it is.
   #
   # For a private stack, guard that port: identity is only checked at
-  # vramux, and a port published on loopback is reachable by every local
-  # user. Either do not publish it (vramux reaches the stack on a docker
-  # network), or add an nftables output rule that drops connections to it
-  # unless `meta skuid` is vramux's user.
+  # vramux and its front, and a port published on loopback is reachable by
+  # every local user. Either do not publish it (vramux reaches the stack on
+  # a docker network), or add an nftables output rule that drops connections
+  # to it unless `meta skuid` is vramux's user, which the front runs as too.
   # `restore_after` and `lend_after` are refused here: the stack runs only
   # while work is queued.
   #
@@ -169,7 +171,7 @@ models:
   #  kind: docker
   #  compose_file: /path/to/image-stack/docker-compose.yml
   #  compose_service: imagestack
-  #  port: 18188                # the stack's own, used only by vramux
+  #  port: 18188                # the stack's own, used only by vramux and the front
   #  front_port: 8188           # where clients point, unchanged
   #  allow_uids: [0, 1000]
   #  health_path: /system_stats

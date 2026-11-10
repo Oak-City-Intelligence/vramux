@@ -46,3 +46,31 @@ def test_only_one_module_talks_to_vramux():
             continue
         text = path.read_text()
         assert "/gpu/" not in text.split('"""', 2)[2], path.name
+
+
+def test_the_fronts_reader_of_the_socket_table_is_vramuxs_own_kept_in_step():
+    # The front shares no code with vramux, so the reader both use to tell
+    # callers apart is a copy. This holds the copy to the original: the same
+    # code, docstrings aside.
+    vramux_peers = PACKAGE.parent.parent.parent / "vramux" / "peers.py"
+
+    def code(path: Path) -> dict:
+        out = {}
+        for node in ast.parse(path.read_text()).body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                for inner in ast.walk(node):
+                    body = getattr(inner, "body", None)
+                    if isinstance(body, list) and body and isinstance(body[0], ast.Expr) \
+                            and isinstance(getattr(body[0], "value", None), ast.Constant) \
+                            and isinstance(body[0].value.value, str):
+                        inner.body = body[1:] or [ast.Pass()]
+                out[node.name] = ast.dump(node)
+            elif isinstance(node, ast.Assign):
+                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                if names and names[0] != "log":
+                    out[names[0]] = ast.dump(node)
+        return out
+
+    ours, theirs = code(PACKAGE / "peers.py"), code(vramux_peers)
+    assert set(ours) == set(theirs)
+    assert [name for name in ours if ours[name] != theirs[name]] == []
