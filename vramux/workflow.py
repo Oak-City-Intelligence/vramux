@@ -31,7 +31,8 @@ export step by step:
 What cannot be converted exactly is refused with `Refused`, which names the
 node: a node the server does not have, a widget kind this module does not
 model, a text whose `{a|b}` choices the editor would draw at random, a
-graph whose links do not hold together. It never guesses.
+legacy group node, a graph whose links do not hold together. It never
+guesses.
 
 Editor settings are taken at their defaults (control after generate, float
 rounding), as an editor with nothing changed would export.
@@ -58,6 +59,9 @@ REROUTE = "Reroute"
 PRIMITIVE = "PrimitiveNode"
 # Set/Get pairs (KJNodes): a Get stands for whatever feeds the Set of its name.
 SET_NODE, GET_NODE = "SetNode", "GetNode"
+# A legacy group node's type: the name of one of the graph's own
+# `extra.groupNodes` after this prefix, `/` for `>` in older saves.
+GROUP_PREFIXES = ("workflow>", "workflow/")
 
 # Classes whose widgets the editor's own scripts rework in ways not modelled
 # here: refused rather than converted wrong.
@@ -596,6 +600,27 @@ def dedupe_subgraph_ids(wf: dict, subs: List[dict],
     return subs, root_nodes
 
 
+def _refuse_group_nodes(groups: Any, root_nodes: list, subs: List[dict]) -> None:
+    """A legacy group node is refused where it stands. The editor turns each
+    one into a subgraph as it loads the graph, a muted or bypassed one too,
+    and numbers the result itself; none of that is modelled here. A group the
+    graph defines and never uses changes nothing the editor exports."""
+    if not groups:
+        return
+    if not isinstance(groups, dict):
+        raise Refused(None, None, None, "its extra.groupNodes is not a map of group definitions")
+    for nodes, sub in [(root_nodes, None)] + [(s.get("nodes") or [], s) for s in subs]:
+        for raw in nodes:
+            kind = raw.get("type") if isinstance(raw, dict) else None
+            if not isinstance(kind, str) or not kind.startswith(GROUP_PREFIXES) \
+                    or kind[len(GROUP_PREFIXES[0]):] not in groups:
+                continue
+            where = f" (inside subgraph '{sub.get('name') or sub.get('id')}')" if sub else ""
+            raise Refused(raw.get("id"), raw.get("title") or kind, kind,
+                          f"it is a legacy group node{where}, which this converter does not "
+                          f"expand; convert it to a subgraph and save again")
+
+
 class Converter:
     def __init__(self, workflow: dict, object_info: dict,
                  now: Optional[datetime.datetime] = None) -> None:
@@ -614,12 +639,10 @@ class Converter:
         if not is_saved_workflow(wf):
             raise Refused(None, None, None, "this is not a saved graph (no nodes and links)")
         extra = wf.get("extra") if isinstance(wf.get("extra"), dict) else {}
-        if extra.get("groupNodes"):
-            raise Refused(None, None, None, "it uses legacy group nodes, which this converter "
-                          "does not expand; convert them to subgraphs and save again")
         definitions = wf.get("definitions") if isinstance(wf.get("definitions"), dict) else {}
         subs = [s for s in definitions.get("subgraphs") or [] if isinstance(s, dict)]
         root_nodes = wf.get("nodes") or []
+        _refuse_group_nodes(extra.get("groupNodes"), root_nodes, subs)
         if subs:
             subs, root_nodes = dedupe_subgraph_ids(wf, subs, root_nodes)
         for sub in subs:

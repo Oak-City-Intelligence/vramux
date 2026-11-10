@@ -437,3 +437,48 @@ def test_what_a_custom_script_does_that_is_not_modelled_is_refused(workflow, nod
     with pytest.raises(Refused) as caught:
         convert(workflow, VHS_DEFS, now=NOW)
     assert caught.value.node_id == node_id and words in str(caught.value)
+
+
+GROUPS = {"pair": {"nodes": [{"type": "EmptyLatent"}, {"type": "Decode"}], "links": [],
+                   "external": []}}
+
+
+def test_a_group_the_graph_defines_and_never_uses_changes_nothing():
+    """The editor exports the same prompt with and without the definition."""
+    wf = basic()
+    wf["extra"]["groupNodes"] = GROUPS
+    assert convert(wf, DEFS, now=NOW) == convert(basic(), DEFS, now=NOW)
+
+
+@pytest.mark.parametrize("kind", ["workflow>pair", "workflow/pair"])
+@pytest.mark.parametrize("mode", [0, 2, 4])
+def test_a_legacy_group_node_is_refused_naming_it_whatever_its_mode(kind, mode):
+    """The editor turns a group node into a subgraph as it loads the graph,
+    muted and bypassed ones too, and numbers the result itself."""
+    wf = basic()
+    wf["extra"]["groupNodes"] = GROUPS
+    wf["nodes"].append(node(40, kind, [512, 512, 1], mode=mode, title="Latent pair"))
+    with pytest.raises(Refused) as caught:
+        convert(wf, DEFS, now=NOW)
+    exc = caught.value
+    assert (exc.node_id, exc.node_type, exc.title) == ("40", kind, "Latent pair")
+    assert "legacy group node" in exc.reason and "#40" in str(exc)
+
+
+def test_a_legacy_group_node_inside_a_subgraph_is_refused_naming_it_and_the_subgraph():
+    wf = subgraph_workflow()
+    wf["extra"]["groupNodes"] = GROUPS
+    wf["definitions"]["subgraphs"][0]["nodes"].append(node(41, "workflow>pair", []))
+    with pytest.raises(Refused) as caught:
+        convert(wf, DEFS)
+    exc = caught.value
+    assert (exc.node_id, exc.node_type) == ("41", "workflow>pair")
+    assert "legacy group node" in exc.reason and "'Sample'" in exc.reason
+
+
+def test_group_definitions_that_are_not_a_map_are_refused():
+    wf = basic()
+    wf["extra"]["groupNodes"] = ["pair"]
+    with pytest.raises(Refused) as caught:
+        convert(wf, DEFS, now=NOW)
+    assert "groupNodes" in caught.value.reason
