@@ -386,3 +386,81 @@ def test_the_example_config_has_no_unknown_keys(isolated_registry, tmp_path, cap
     assert not [r for r in caplog.records if "not a key vramux knows" in r.getMessage()]
     tags = set(yaml.safe_load(example.read_text())["models"])
     assert all(reg.get(t) is not None for t in tags)
+
+
+# ---- keys of the other kind -----------------------------------------------
+
+
+def test_a_llama_server_entry_reads_idle_timeout_and_quantization(isolated_registry, tmp_path):
+    # Both are set on llama-server entries in real configs: a vision model that
+    # should leave the card sooner than the default, a quant named for /api/tags.
+    blob = gguf(tmp_path / "m", "a.gguf")
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "vl:4b": {"gguf": str(blob), "idle_timeout": 120, "quantization": "Q8_0"},
+        "plain:1": {"gguf": str(blob), "ctx": 2048},
+    })
+    reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    vl = reg.get("vl:4b")
+    assert vl.idle_timeout == 120.0
+    assert vl.quantization == "Q8_0"
+    assert vl.to_ollama_tag_entry()["details"]["quantization_level"] == "Q8_0"
+    plain = reg.get("plain:1")
+    assert plain.idle_timeout is None and plain.quantization == ModelSpec.quantization
+
+
+@pytest.mark.parametrize("key,value", [
+    ("port", 9000),
+    ("compose_file", "/srv/x/compose.yml"),
+    ("compose_service", "x"),
+    ("restore_after", 60),
+    ("lend_after", 60),
+    ("busy_path", "/queue"),
+    ("health_path", "/ready"),
+    ("served_name", "x"),
+    ("weights_dir", "/srv/x"),
+])
+def test_a_docker_key_on_a_llama_server_entry_is_refused(
+    isolated_registry, tmp_path, caplog, key, value,
+):
+    blob = gguf(tmp_path / "m", "a.gguf")
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "mine:1": {"gguf": str(blob), key: value},
+        "other:1": {"gguf": str(blob)},
+    })
+    with caplog.at_level("ERROR", logger="vramux.registry"):
+        reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    assert reg.get("mine:1") is None, f"{key} looks set on a llama-server entry and does nothing"
+    assert reg.get("other:1") is not None
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.getMessage() == f"mine:1: {key} is not read for a llama-server entry — entry skipped"
+
+
+@pytest.mark.parametrize("key,value", [
+    ("gguf", "/srv/a.gguf"),
+    ("n_gpu_layers", 99),
+    ("extra_args", ["--flash-attn"]),
+    ("embedding", True),
+])
+def test_a_llama_server_key_on_a_docker_entry_is_refused(
+    isolated_registry, tmp_path, caplog, key, value,
+):
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "mine:1": {**_stack(tmp_path), key: value},
+        "other:1": _stack(tmp_path),
+    })
+    with caplog.at_level("ERROR", logger="vramux.registry"):
+        reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    assert reg.get("mine:1") is None
+    assert reg.get("other:1") is not None
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.getMessage() == f"mine:1: {key} is not read for a docker entry — entry skipped"
+
+
+def test_an_unknown_kind_is_refused_by_name(isolated_registry, tmp_path, caplog):
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "mine:1": {**_stack(tmp_path), "kind": "dokcer"},
+    })
+    with caplog.at_level("ERROR", logger="vramux.registry"):
+        reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    assert reg.get("mine:1") is None
+    assert "mine:1: kind must be one of llama-server, docker, got 'dokcer'" in caplog.text

@@ -25,7 +25,10 @@ ctx_overrides:
 
 # An entry with a key vramux does not know (a typo, or a key from a newer
 # release) is refused with an error naming the model and the key, so the model
-# is absent rather than served without the setting you wrote.
+# is absent rather than served without the setting you wrote. So is a key only
+# the other kind reads: `port` or `restore_after` on a llama-server entry,
+# `gguf` or `extra_args` on a docker one. `idle_timeout` and `quantization`
+# are read for both kinds.
 models:
 
   # --- kind: llama-server (the default) -----------------------------------
