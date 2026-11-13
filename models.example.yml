@@ -23,6 +23,9 @@ ctx_overrides:
   nomic-embed-text:latest: 8192
 
 
+# An entry with a key vramux does not know (a typo, or a key from a newer
+# release) is refused with an error naming the model and the key, so the model
+# is absent rather than served without the setting you wrote.
 models:
 
   # --- kind: llama-server (the default) -----------------------------------
