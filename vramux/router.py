@@ -1334,10 +1334,8 @@ class Router:
         except ClientGone:
             return _client_gone()
         try:
-            path = request.match_info.get("path", "")
-            upstream_url = f"{self.arbiter.upstream_for(spec.tag)}/{path}"
-            if request.query_string:
-                upstream_url += f"?{request.query_string}"
+            upstream_url = yarl.URL(
+                self.arbiter.upstream_for(spec.tag) + _raw_rest(request), encoded=True)
             headers = {
                 k: v for k, v in request.headers.items()
                 if k.lower() not in self._PROXY_DROP
@@ -1383,11 +1381,7 @@ class Router:
         load."""
         # The path and query as they were sent, not as they decode: a `%23`
         # in a file name must reach the front as one.
-        raw = request.rel_url.raw_path.split("/", 3)
-        target = "http://front/" + (raw[3] if len(raw) > 3 else "")
-        if request.rel_url.raw_query_string:
-            target += "?" + request.rel_url.raw_query_string
-        url = yarl.URL(target, encoded=True)
+        url = yarl.URL("http://front" + _raw_rest(request), encoded=True)
         who = {FOR_UID: name_uid(self.caller(request))}
         session = self._front_session(spec)
         try:
@@ -1573,6 +1567,20 @@ def _resident_detail(arbiter, cache) -> List[dict]:
             "server_bin": str(resident.spec.server_bin) if resident.spec.server_bin else None,
         })
     return rows
+
+
+def _raw_rest(request: web.Request) -> str:
+    """What follows `/m/{tag}`, path and query, as the caller sent them:
+    `/m/{tag}/view?filename=a%23b` gives `/view?filename=a%23b`.
+
+    What is passed on is the raw form, never the decoded one: a `%23` or a
+    `%26` in a file name decodes to `#` or `&`, which the next hop reads as
+    a fragment or a new parameter, and the file cannot be asked for."""
+    raw = request.rel_url.raw_path.split("/", 3)
+    out = "/" + (raw[3] if len(raw) > 3 else "")
+    if request.rel_url.raw_query_string:
+        out += "?" + request.rel_url.raw_query_string
+    return out
 
 
 def _gone(request):
