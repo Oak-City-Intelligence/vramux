@@ -438,6 +438,35 @@ def _access_fields(tag: str, entry: Dict, fronts: Dict[int, str]) -> Optional[Di
     return out
 
 
+# Every key a `models:` entry may carry, across both kinds. A key outside this
+# set is refused, not ignored: a misspelt `private:`, or one written for newer
+# code and read by older code, would otherwise serve a private model to every
+# caller without a word. Add a key here when the loader learns to read it.
+ENTRY_KEYS = frozenset({
+    # both kinds
+    "kind", "ctx", "family", "quantization", "vram_mb", "exclusive", "priority",
+    "idle_timeout", "private", "allow_uids", "front_port",
+    # llama-server
+    "gguf", "n_gpu_layers", "extra_args", "embedding", "server_bin",
+    # docker
+    "compose_file", "compose_service", "port", "health_path", "served_name",
+    "busy_path", "restore_after", "lend_after", "weights_dir",
+    # render jobs
+    "jobs", "render_start_deadline", "render_batch_trigger", "llm_latency_bound",
+})
+
+
+def _unknown_keys(tag: str, entry: Dict) -> bool:
+    """Log and return True if `entry` carries a key the loader does not read."""
+    unknown = sorted(str(k) for k in entry if k not in ENTRY_KEYS)
+    if unknown:
+        log.error(
+            "%s: %s %s not a key vramux knows — entry skipped",
+            tag, ", ".join(unknown), "is" if len(unknown) == 1 else "are",
+        )
+    return bool(unknown)
+
+
 class ModelRegistry:
     """Loads model specs from YAML config, with discovery from a model dir
     and a final fallback to ollama-blob manifests."""
@@ -474,6 +503,8 @@ class ModelRegistry:
                     spec.ctx_size = int(ctx)
             fronts: Dict[int, str] = {}
             for tag, entry in (data.get("models") or {}).items():
+                if _unknown_keys(tag, entry):
+                    continue
                 kind = entry.get("kind", KIND_LLAMA_SERVER)
                 job_fields = _job_fields(tag, entry)
                 if job_fields is None:

@@ -353,3 +353,36 @@ def test_allow_uids_makes_an_entry_private_and_lets_it_take_jobs(isolated_regist
     assert img.jobs == "comfy" and img.front_port == 8190
     assert reg.get("also:1").jobs == "comfy"
     assert reg.get("chat:1").private and reg.get("chat:1").allow_uids == frozenset({1001})
+
+
+# ---- unknown keys ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["llama-server", "docker"])
+def test_an_unknown_key_refuses_the_entry_by_model_and_key(
+    isolated_registry, tmp_path, caplog, kind,
+):
+    # A misspelt `private:` read as nothing at all is a private model served
+    # to everyone; so is a key added by newer code, read by older code.
+    blob = gguf(tmp_path / "m", "a.gguf")
+    entry = _stack(tmp_path) if kind == "docker" else {"gguf": str(blob)}
+    cfg = write_yaml(tmp_path / "models.yml", {
+        "mine:1": {**entry, "privat": True},
+        "other:1": dict(entry),
+    })
+    with caplog.at_level("ERROR", logger="vramux.registry"):
+        reg = ModelRegistry(config_file=cfg, model_dir=tmp_path / "nope")
+    assert reg.get("mine:1") is None, "an unknown key refuses the entry, it is not ignored"
+    assert reg.get("other:1") is not None
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.getMessage().startswith("mine:1: ")
+    assert "privat" in record.getMessage()
+
+
+def test_the_example_config_has_no_unknown_keys(isolated_registry, tmp_path, caplog):
+    example = Path(__file__).resolve().parent.parent / "models.example.yml"
+    with caplog.at_level("ERROR", logger="vramux.registry"):
+        reg = ModelRegistry(config_file=example, model_dir=tmp_path / "nope")
+    assert not [r for r in caplog.records if "not a key vramux knows" in r.getMessage()]
+    tags = set(yaml.safe_load(example.read_text())["models"])
+    assert all(reg.get(t) is not None for t in tags)
