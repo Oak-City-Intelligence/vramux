@@ -541,12 +541,12 @@ async def test_a_stack_that_keeps_failing_fails_the_head_job(rig, monkeypatch):
     assert arbiter.events.count("start-failed:stack:1") == 3
     assert {w.error for w in head.workflows} == {"stack failed to start 3 times"}
     assert second.state == PENDING, "only the head job is failed"
-    gap = sch._not_before - time.monotonic()
+    gap = sch._away[STACK] - time.monotonic()
     assert 0.03 < gap <= 0.04 + 0.01, "the third failure backs off 4x the base"
 
     arbiter.fail_next_start = False
     await until(lambda: second.terminal)
-    assert sch._failures == 0, "a successful flip resets the backoff"
+    assert STACK not in sch._failures, "a successful flip resets the backoff"
 
 
 async def test_an_exception_in_a_workflow_charges_an_attempt(rig, monkeypatch):
@@ -698,6 +698,47 @@ async def test_a_request_parked_at_flip_back_is_admitted_before_the_next_flip(ri
     assert order[:3] == ["hold", "chat admitted", "hold"], order
 
 
+class PickyArbiter(StackArbiter):
+    """Fails every start of the tags in `failing`, and only those."""
+
+    def __init__(self, upstream: str, **kw):
+        super().__init__(upstream, **kw)
+        self.failing = set()
+
+    def _make_backend(self, spec, port=None):
+        self.fail_next_start = spec.tag in self.failing
+        return super()._make_backend(spec, port)
+
+
+async def test_one_stacks_failures_are_not_charged_to_another(tmp_path, monkeypatch):
+    monkeypatch.setattr(sched_mod, "QUIET_GRACE", 0.0)
+    monkeypatch.setattr(sched_mod, "_FLIP_RETRY", 0.2)
+    monkeypatch.setattr(sched_mod, "_STARTS_PER_JOB", 4)
+    other = "stack:2"
+    arbiter = PickyArbiter("http://127.0.0.1:9", drain_timeout=0.2,
+                           startup_timeout=5.0, busy_wait=5.0)
+    arbiter.failing = {STACK, other}
+    second = spec(other, kind=KIND_DOCKER, exclusive=True, idle_timeout=0,
+                  busy_path="/queue", jobs="comfy")
+    store = JobStore(tmp_path / "jobs.json")
+    sch = Scheduler(Reg(stack_spec(), second, spec("llm:27b")), arbiter, store)
+    try:
+        store.submit(STACK, [{"a": {}}])
+        sch.start()
+        await until(lambda: arbiter.events.count(f"start-failed:{STACK}") == 3)
+        # The first stack now waits four times the base for its fourth try.
+        # The second's first failure is its own first, not the fourth in a row.
+        theirs = store.submit(other, [{"b": {}}])
+        sch.wake()
+        await until(lambda: arbiter.events.count(f"start-failed:{other}") == 2)
+        failed = [e for e in arbiter.events if e.startswith("start-failed:")]
+        assert failed[:5] == [f"start-failed:{STACK}"] * 3 + [f"start-failed:{other}"] * 2, (
+            "the second stack waits out its own base, not the first stack's backoff")
+        assert theirs.state == PENDING, "two failed starts of its own fail no job"
+    finally:
+        await sch.close()
+
+
 async def test_a_refusal_to_make_room_backs_off_but_fails_no_job(rig, monkeypatch):
     _fake, build = rig
     monkeypatch.setattr(sched_mod, "QUIET_GRACE", 0.0)
@@ -710,6 +751,6 @@ async def test_a_refusal_to_make_room_backs_off_but_fails_no_job(rig, monkeypatc
     monkeypatch.setattr(arbiter, "_make_room_for", outranked)
     job = store.submit(STACK, [{"a": {}}])
     sch.start()
-    await until(lambda: sch._failures >= 4)
+    await until(lambda: sch._failures.get(STACK, 0) >= 4)
     assert job.state == PENDING, "the stack never failed to start; nothing is failed"
-    assert sch._failed_starts == 0
+    assert sch._failed_starts.get(STACK, 0) == 0
