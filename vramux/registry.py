@@ -438,22 +438,29 @@ def _access_fields(tag: str, entry: Dict, fronts: Dict[int, str]) -> Optional[Di
     return out
 
 
-# Every key a `models:` entry may carry, across both kinds. A key outside this
-# set is refused, not ignored: a misspelt `private:`, or one written for newer
-# code and read by older code, would otherwise serve a private model to every
-# caller without a word. Add a key here when the loader learns to read it.
-ENTRY_KEYS = frozenset({
-    # both kinds
+# Every key a `models:` entry may carry, by the kind that reads it. A key
+# outside all of them is refused, not ignored: a misspelt `private:`, or one
+# written for newer code and read by older code, would otherwise serve a
+# private model to every caller without a word. A key only the other kind
+# reads is refused the same way: `restore_after` on a llama-server entry, or
+# `gguf` on a docker one, would otherwise look set and do nothing. Add a key
+# here when the loader learns to read it.
+COMMON_KEYS = frozenset({
     "kind", "ctx", "family", "quantization", "vram_mb", "exclusive", "priority",
-    "idle_timeout", "private", "allow_uids", "front_port",
-    # llama-server
-    "gguf", "n_gpu_layers", "extra_args", "embedding", "server_bin",
-    # docker
-    "compose_file", "compose_service", "port", "health_path", "served_name",
-    "busy_path", "restore_after", "lend_after", "weights_dir",
-    # render jobs
-    "jobs", "render_start_deadline", "render_batch_trigger", "llm_latency_bound",
+    "idle_timeout", "private", "allow_uids",
 })
+KIND_KEYS = {
+    KIND_LLAMA_SERVER: frozenset({
+        "gguf", "n_gpu_layers", "extra_args", "embedding", "server_bin",
+    }),
+    KIND_DOCKER: frozenset({
+        "compose_file", "compose_service", "port", "health_path", "served_name",
+        "busy_path", "restore_after", "lend_after", "weights_dir", "front_port",
+        # render jobs
+        "jobs", "render_start_deadline", "render_batch_trigger", "llm_latency_bound",
+    }),
+}
+ENTRY_KEYS = COMMON_KEYS.union(*KIND_KEYS.values())
 
 
 def _unknown_keys(tag: str, entry: Dict) -> bool:
@@ -465,6 +472,25 @@ def _unknown_keys(tag: str, entry: Dict) -> bool:
             tag, ", ".join(unknown), "is" if len(unknown) == 1 else "are",
         )
     return bool(unknown)
+
+
+def _other_kind_keys(tag: str, entry: Dict) -> bool:
+    """Log and return True if `entry` names no kind vramux knows, or carries a
+    key only the other kind reads."""
+    kind = entry.get("kind", KIND_LLAMA_SERVER)
+    if kind not in KIND_KEYS:
+        log.error(
+            "%s: kind must be one of %s, got %r — entry skipped",
+            tag, ", ".join(KIND_KEYS), kind,
+        )
+        return True
+    foreign = sorted(str(k) for k in entry if k not in COMMON_KEYS | KIND_KEYS[kind])
+    if foreign:
+        log.error(
+            "%s: %s %s not read for a %s entry — entry skipped",
+            tag, ", ".join(foreign), "is" if len(foreign) == 1 else "are", kind,
+        )
+    return bool(foreign)
 
 
 class ModelRegistry:
@@ -511,6 +537,10 @@ class ModelRegistry:
                     continue
                 access = _access_fields(tag, entry, fronts)
                 if access is None:
+                    continue
+                # After the job and access checks, whose messages say more
+                # than this one would about the keys they own.
+                if _other_kind_keys(tag, entry):
                     continue
                 if access.get("front_port") is not None:
                     fronts[access["front_port"]] = tag
@@ -566,6 +596,8 @@ class ModelRegistry:
                     vram_mb=(int(entry["vram_mb"]) if entry.get("vram_mb") is not None else None),
                     exclusive=bool(entry.get("exclusive", False)),
                     priority=(int(entry["priority"]) if entry.get("priority") is not None else None),
+                    idle_timeout=(float(entry["idle_timeout"]) if entry.get("idle_timeout") is not None else None),
+                    quantization=str(entry.get("quantization", ModelSpec.quantization)),
                     private=private,
                     **access,
                 )
