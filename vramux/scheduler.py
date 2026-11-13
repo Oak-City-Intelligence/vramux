@@ -87,7 +87,9 @@ _HANDOVER_WATCH = 900.0
 # After a flip that failed, or a stack that went away mid-drain, how long
 # before trying again: doubling from `_FLIP_RETRY` per consecutive failure up
 # to `_FLIP_RETRY_MAX`, reset by a flip that works. Without it a broken stack
-# is a loop of loads, each one evicting the language models for nothing.
+# is a loop of loads, each one evicting the language models for nothing. The
+# count and the wait belong to the stack that failed: another stack's first
+# failure waits the base, not the doubling a broken neighbour has earned.
 _FLIP_RETRY = 30.0
 _FLIP_RETRY_MAX = 900.0
 
@@ -245,14 +247,16 @@ class Scheduler:
         self._task: Optional[asyncio.Task] = None
         self._watch: Optional[asyncio.Task] = None
         self._session: Optional[aiohttp.ClientSession] = None
-        # Monotonic time before which no trigger flips: after a failed flip,
-        # or the slice owed to the language models after a latency-bound
-        # flip-back — without it the deadline, already past, flips straight
-        # back and the bound buys nothing.
+        # Monotonic time before which no trigger flips: the slice owed to the
+        # language models after a latency-bound flip-back — without it the
+        # deadline, already past, flips straight back and the bound buys
+        # nothing — or after a scheduler step that failed outside any flip.
         self._not_before = 0.0
-        # Consecutive failed flips (backoff), and of those the failed starts.
-        self._failures = 0
-        self._failed_starts = 0
+        # Consecutive failed flips per tag (backoff), and of those the failed
+        # starts. The key None counts steps that failed before choosing a
+        # stack; those hold back the card, since no one stack is at fault.
+        self._failures: Dict[Optional[str], int] = {}
+        self._failed_starts: Dict[str, int] = {}
         # Every prompt id this process submitted, so a window counting a
         # human's prompts does not count vramux's own.
         self._submitted: set = set()
@@ -358,8 +362,9 @@ class Scheduler:
             return False
 
     def _held_back(self, spec: ModelSpec, now: float) -> bool:
-        """Whether `spec` is waiting out a front that did not answer or a
-        stack that was lost, and is not due to be tried again yet."""
+        """Whether `spec` is waiting out a front that did not answer, a stack
+        that was lost or a flip of its own that failed, and is not due to be
+        tried again yet."""
         return now < self._away.get(spec.tag, 0.0)
 
     async def _front_returns(self) -> bool:
@@ -431,8 +436,9 @@ class Scheduler:
     def decide(self) -> Optional[Tuple[ModelSpec, str]]:
         """Whether to flip to render now, for which model, and why."""
         now = time.monotonic()
-        # First, window or not: a stack that failed to come up must not be
-        # retried in a loop because somebody is holding a window open on it.
+        # First, window or not: the slice owed to the language models is not
+        # cut short because somebody is holding a window open. A stack that
+        # failed to come up is held back below, window or not, and alone.
         if now < self._not_before:
             return None
         if self._owed:
@@ -470,6 +476,7 @@ class Scheduler:
 
     async def _run(self) -> None:
         while True:
+            choice = None
             try:
                 choice = self.decide()
                 if choice is None:
@@ -484,14 +491,19 @@ class Scheduler:
                 raise
             except Exception:
                 log.exception("scheduler step failed")
-                self._failed()
+                self._failed(choice[0].tag if choice else None)
                 await asyncio.sleep(_TICK)
 
-    def _failed(self) -> float:
-        """Count a failed flip and back off for it. Returns the wait."""
-        self._failures += 1
-        wait = retry_after(self._failures)
-        self._not_before = time.monotonic() + wait
+    def _failed(self, tag: Optional[str]) -> float:
+        """Count a failed flip of `tag` and hold that tag back for it, or with
+        no tag, hold back the card. Returns the wait."""
+        failures = self._failures[tag] = self._failures.get(tag, 0) + 1
+        wait = retry_after(failures)
+        until = time.monotonic() + wait
+        if tag is None:
+            self._not_before = max(self._not_before, until)
+        else:
+            self._away[tag] = max(self._away.get(tag, 0.0), until)
         return wait
 
     # ---- render mode ----------------------------------------------------------
@@ -543,18 +555,23 @@ class Scheduler:
             self.render_since = None
             if not isinstance(exc, Exception):
                 raise
-            wait = self._failed()
+            wait = self._failed(spec.tag)
             log.warning("could not flip to render for %s (failure %d in a row): %s "
-                        "— retrying in %.0fs", spec.tag, self._failures, exc, wait)
+                        "— retrying in %.0fs", spec.tag, self._failures[spec.tag], exc, wait)
             # Only the stack failing to come up counts against a job. A lease
             # that outranks the load, or a load still in progress, is the card
             # being busy: back off, but nobody's job is at fault.
             if timings.get("stage") == "start":
-                self._failed_starts += 1
-                if self._failed_starts % _STARTS_PER_JOB == 0:
-                    self._fail_head_job(spec, self._failed_starts)
+                starts = self._failed_starts[spec.tag] = (
+                    self._failed_starts.get(spec.tag, 0) + 1)
+                if starts % _STARTS_PER_JOB == 0:
+                    self._fail_head_job(spec, starts)
             return
-        self._failures = self._failed_starts = 0
+        # This stack's count, and the card's: a step got as far as a flip.
+        # Another stack's count is its own to clear.
+        self._failures.pop(spec.tag, None)
+        self._failures.pop(None, None)
+        self._failed_starts.pop(spec.tag, None)
         total = time.monotonic() - decided
         self._handover("to_render", total, timings.get("evict_s", 0.0),
                        timings.get("load_s", 0.0), pending, trigger)
