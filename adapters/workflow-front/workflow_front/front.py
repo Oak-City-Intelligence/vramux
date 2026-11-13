@@ -51,6 +51,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
+import yarl
 from aiohttp import web
 
 from .core import SELF, Away, Core
@@ -778,12 +779,18 @@ class Front:
 
     # ---- forwarded ------------------------------------------------------------
 
-    async def proxy(self, request: web.Request, base: str, rest: str) -> Optional[web.StreamResponse]:
-        """Forward verbatim. None if the stack could not be reached at all —
-        the caller then answers as if it were stopped."""
-        url = base + rest
-        if request.query_string:
-            url += f"?{request.query_string}"
+    async def proxy(self, request: web.Request, base: str, rest: str,
+                    under: str = "") -> Optional[web.StreamResponse]:
+        """Forward verbatim: the request's path below `under`, and its query.
+        None if the stack could not be reached at all — the caller then
+        answers as if it were stopped."""
+        # The path and query as they were sent, not as they decode: `rest` is
+        # the decoded path, for routing on, and a `%23` or `%26` in a file
+        # name would reach the stack as a fragment or a new parameter.
+        sent = request.rel_url.raw_path[len(under):]
+        if request.rel_url.raw_query_string:
+            sent += "?" + request.rel_url.raw_query_string
+        url = yarl.URL(base + sent, encoded=True)
         headers = {k: v for k, v in request.headers.items() if k.lower() not in _PROXY_DROP}
         body = await request.read()
         try:
@@ -829,7 +836,7 @@ class Front:
             while not ws.closed:
                 base = await self._up(ask)
                 if base is not None:
-                    await self._bridge(ask, ws, base, sid, request.query_string)
+                    await self._bridge(ask, ws, base, sid, request.rel_url.raw_query_string)
                 else:
                     await self._hold(ask, ws, sid)
         except (ConnectionResetError, asyncio.CancelledError):
@@ -863,7 +870,8 @@ class Front:
                       query: str) -> None:
         qs = query if "clientId=" in query else "&".join(p for p in (query, f"clientId={sid}") if p)
         try:
-            upstream = await self.standin.session().ws_connect(f"{base}/ws?{qs}", heartbeat=30)
+            upstream = await self.standin.session().ws_connect(
+                yarl.URL(f"{base}/ws?{qs}", encoded=True), heartbeat=30)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             log.info("%s: the stack's socket would not open (%s)", self.tag, exc)
             await self._hold_briefly(ws)
@@ -951,7 +959,7 @@ class Front:
             return await self._history_out(upstream, sub[len("/history/"):])
         if method == "GET" and sub == "/queue":
             return await self._queue_out(upstream)
-        resp = await self.proxy(request, upstream, sub)
+        resp = await self.proxy(request, upstream, sub, under=FRONT_STACK)
         return resp if resp is not None else self._unreached()
 
     @staticmethod

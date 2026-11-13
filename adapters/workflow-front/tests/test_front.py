@@ -78,7 +78,12 @@ class FrontStack(FakeStack):
         app.router.add_post("/queue", self.record)
         app.router.add_post("/interrupt", self.record)
         app.router.add_get("/ws", self.ws)
+        app.router.add_get("/files/{name}", self.file)
         return app
+
+    @staticmethod
+    async def file(request):
+        return web.json_response({"name": request.match_info["name"]})
 
     async def extensions(self, _request):
         if getattr(self, "snapshot_gate", None) is not None:
@@ -614,6 +619,28 @@ async def test_while_running_requests_and_the_socket_are_proxied(rig, monkeypatc
     assert msg["type"] == "status" and msg["data"]["sid"] == "agent-1"
     assert not ws.closed
     await ws.close()
+
+
+async def test_while_running_a_file_name_reaches_the_stack_as_it_was_encoded(rig, monkeypatch):
+    """`%23` and `%26` in a file name are `#` and `&` once decoded: sent on
+    that way, the stack reads a fragment and a new parameter instead. On the
+    front's port and through vramux's model route alike."""
+    r = await rig()
+    r.fake.gate = asyncio.Event()
+    await r.front.post("/prompt", json={"prompt": GRAPH})
+    flip_now(r, monkeypatch)
+    await until(lambda: r.sch.serving(STACK) is not None and r.fake.bodies)
+
+    for get in (r.front.get, lambda path: r.main.get(f"/m/{STACK}{path}")):
+        view = await get("/view?filename=a%23b%26c.png&type=output")
+        assert view.status == 200
+        assert await view.read() == b"png:a#b&c.png"
+        file = await get("/files/a%23b%26c.png")
+        assert file.status == 200
+        assert await file.json() == {"name": "a#b&c.png"}
+
+    r.fake.gate.set()
+    await stopped_after_render(r)
 
 
 async def test_a_socket_opened_while_stopped_reports_the_queue(rig):

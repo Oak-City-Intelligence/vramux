@@ -176,6 +176,33 @@ async def test_model_proxy_admits_then_forwards_verbatim():
     }
 
 
+async def test_model_proxy_passes_a_file_name_on_as_it_was_encoded():
+    """`%23` and `%26` in a file name are `#` and `&` once decoded: sent on
+    that way, the backend reads a fragment and a new parameter instead."""
+    seen = []
+
+    async def upstream_handler(request: web.Request):
+        seen.append((request.match_info["p"], dict(request.query)))
+        return web.Response(body=b"file")
+
+    up = web.Application()
+    up.router.add_route("*", "/{p:.*}", upstream_handler)
+    async with TestServer(up) as upstream:
+        arbiter = _RealUpstreamArbiter(str(upstream.make_url("")).rstrip("/"))
+        reg = ModelRegistry()
+        reg._specs = {"img:1": spec("img:1")}  # noqa: SLF001
+        app = make_app(reg, arbiter)
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.get("/m/img:1/view?filename=a%23b%26c.png&type=output")
+            assert resp.status == 200
+            resp = await client.get("/m/img:1/files/a%23b%26c.png")
+            assert resp.status == 200
+    assert seen == [
+        ("view", {"filename": "a#b&c.png", "type": "output"}),
+        ("files/a#b&c.png", {}),
+    ]
+
+
 async def test_model_proxy_refuses_a_private_model_without_loading_it():
     reached = []
 
